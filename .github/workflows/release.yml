@@ -1,0 +1,71 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build
+        shell: pwsh
+        run: |
+          clang --version
+          clang launcher.c -o launcher.exe '@compile_flags.txt'
+
+      # Release notes are written per release; update this block for the
+      # version the tag refers to.
+      - name: Release notes
+        shell: pwsh
+        run: |
+          @'
+          Launcher 1.0.0 — the first release.
+
+          A small Windows tool that launches a sequence of programs from an INI config
+          and waits for each to be ready before starting the next: an HTTP health
+          endpoint (optionally requiring exact text in the response body), a TCP port,
+          plus an extra delay. Any failure — launch error, ready timeout, or the child
+          exiting early — aborts the whole sequence.
+
+          **Per-program keys**
+
+          - `binary`, `args`, `working_dir`
+          - `ready` — `http://host[:port][/path]`, `host:port`, or `port`
+          - `ready_contains` — exact text the HTTP response body must contain, e.g.
+            `ready_contains="loaded": true`
+          - `ready_timeout` (default 30000 ms), `delay` (default 0 ms)
+
+          **Build**
+
+          Single translation unit with vendored single-header dependencies (`buffer.h`,
+          `config.h`); build with clang and the project `compile_flags.txt`:
+
+          ```
+          clang launcher.c -o launcher.exe "@compile_flags.txt"
+          ```
+
+          The windowless subsystem and `ws2_32.lib` come via `#pragma comment`, so no
+          extra linker flags are needed.
+
+          **Asset**
+
+          `launcher-v1.0.0-windows-x64.exe` — prebuilt with clang (`-O2 -std=c99`);
+          drop it next to your `launcher.ini` and run.
+          '@ | Set-Content -Path release-notes.md -Encoding utf8
+
+      - name: Create release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          Copy-Item launcher.exe "launcher-$tag-windows-x64.exe"
+          gh release create $tag "launcher-$tag-windows-x64.exe" --title "Launcher $tag" --notes-file release-notes.md
