@@ -38,10 +38,12 @@ rc /fo launcher.res launcher.rc
 clang launcher.c launcher.res -o launcher.exe "@compile_flags.txt"
 ```
 
-`rc.exe` (part of the Windows SDK) compiles `launcher.rc`, which embeds the
-application icon from `icons/launcher-play.ico`; the resulting `launcher.res`
-is handed to the linker like any other object file. Drop the `rc` line and the
-`launcher.res` argument to build without the embedded icon.
+`rc.exe` (part of the Windows SDK) compiles `launcher.rc`, which embeds both
+application icons — the play symbol as icon group 1 (the shell reads group 1
+as a file's icon, so that stays the desktop icon) and the stop symbol as
+group 2; the resulting `launcher.res` is handed to the linker like any other
+object file. Drop the `rc` line and the `launcher.res` argument to build
+without the embedded icons.
 
 Linux and macOS:
 

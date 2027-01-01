@@ -69,18 +69,19 @@ jobs:
           cat > release-notes.md <<'EOF'
           Launcher 1.4.0 — application icons.
 
-          The Windows executable now carries an icon: the green play symbol is
-          embedded as the icon-group resource the shell reads for a file's
-          icon. The red stop symbol stays a plain `.ico` file for shortcuts
-          that should show it.
+          The Windows executable now carries icons: the green play symbol is
+          embedded as icon-group resource 1 — the group the shell reads for a
+          file's icon, so play stays the desktop icon — and the red stop
+          symbol as icon-group resource 2.
 
           **Icons**
 
           - `icons/` holds every format: the SVG sources, the Windows `.ico`
             (16–128 px DIBs plus a 256 px PNG), the macOS `.icns`, and the
             Linux PNG set.
-          - `launcher.rc` embeds `icons/launcher-play.ico` as resource ID 1;
-            the resource compiler wraps the `.ico`'s images in the icon group.
+          - `launcher.rc` embeds `icons/launcher-play.ico` as icon group 1
+            and `icons/launcher-stop.ico` as group 2; the resource compiler
+            wraps each `.ico`'s images in its group.
 
           **Build**
 

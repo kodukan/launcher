@@ -1,11 +1,13 @@
-// Launcher — Windows application icon.
+// Launcher — Windows application icons.
 //
-// The play symbol is the executable's icon: the shell reads the icon-group
-// resource with ID 1 as a file's icon, so the group is given ID 1 (rc.exe
-// wraps the .ico's images in the group automatically). The stop symbol stays
-// a plain .ico file for shortcuts that should show it. The icons under
+// The shell reads the icon-group resource with ID 1 as a file's icon, so the
+// play symbol is embedded as group ID 1 and stays the executable's desktop
+// icon. The stop symbol is embedded as group ID 2 for anything that should
+// show it. (rc.exe wraps each .ico's images in a group automatically,
+// numbering the second icon's images after the first.) The icons under
 // icons/ are committed assets. Compile the resource with:
 //
 //   rc /fo launcher.res launcher.rc
 
 1 ICON "icons/launcher-play.ico"
+2 ICON "icons/launcher-stop.ico"
