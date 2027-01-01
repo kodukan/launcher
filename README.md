@@ -15,9 +15,13 @@ still alive.
 Typical use: start a model server (e.g. llama-server), wait until its HTTP
 health endpoint answers, then start the client application that depends on it.
 
+Windows and Linux are supported: one source file, the platform layer selected
+at compile time with `#ifdef _WIN32`.
+
 ## Build
 
-Single translation unit, two dependencies beyond the Windows SDK:
+Single translation unit, two dependencies beyond the standard C library and
+the platform SDK:
 - [`buffer.h`](https://github.com/kodukan/buffer) A single header memory buffer implementation.
 - [`config.h`](https://github.com/kodukan/config) A single header config file implementation.
 
@@ -25,14 +29,23 @@ Both headers are vendored in this repository exactly as published in the
 linked projects (MIT; the license notice is included in each file). When an
 upstream project changes, its vendored copy here is refreshed and re-tested.
 
-With clang and the project `compile_flags.txt`
+With clang and the project `compile_flags.txt`:
+
+Windows:
 
 ```
 clang launcher.c -o launcher.exe "@compile_flags.txt"
 ```
 
-The console subsystem (`/SUBSYSTEM:CONSOLE`) and `ws2_32.lib` are requested
-via `#pragma comment` in `launcher.c`, so no extra linker flags are needed.
+Linux:
+
+```
+clang launcher.c -o launcher "@compile_flags.txt"
+```
+
+On Windows the console subsystem (`/SUBSYSTEM:CONSOLE`) and `ws2_32.lib` are
+requested via `#pragma comment` in `launcher.c`, so no extra linker flags are
+needed; on Linux the plain compile needs nothing extra either.
 Running it from a terminal shows the log output (logic writes to stdout and
 to `launcher.log`) and the shell waits for it and sees its exit code;
 double-clicking it in Explorer opens a console window that stays until the
@@ -41,7 +54,7 @@ sequence finishes.
 ## Usage
 
 ```
-launcher.exe <command> [options]
+launcher[.exe] <command> [options]
 
 commands:
     start            Launch the programs from the config, in order.
@@ -69,7 +82,7 @@ meantime; they do not need it.
 `stop` first) and refuses to run at all if the state file is corrupt. A
 stale state file (everything recorded has exited) is cleaned up
 automatically. `stop` only terminates a recorded pid after re-verifying its
-creation time, so a pid Windows has recycled for an unrelated process is
+creation time, so a pid the system has recycled for an unrelated process is
 never touched; processes that already exited are reported and skipped, not
 errors. After a fully successful `stop` the state file is deleted.
 
@@ -105,7 +118,7 @@ the order they appear in the file:
 |---------------|---------|----------------------------------------------------------------|
 | binary        | -       | required; executable path or bare name                         |
 | args          | empty   | passed to the program verbatim                                 |
-| console       | from `[General]` | true: the program gets its own console window; false: no console (`CREATE_NO_WINDOW`) |
+| console       | from `[General]` | true: own console window (Windows) or inherited terminal (Linux); false: no console at all |
 | working_dir   | -       | working directory for the program (see behavior notes)         |
 | ready         | none    | readiness condition, polled every 250 ms (see below)           |
 | ready_contains | none   | text the HTTP response body must contain (see behavior notes)  |
@@ -128,18 +141,25 @@ escape sequences, so nested quotes can be written without escaping).
 
 - **Bare names** (no path separator) are resolved like the shell does:
   executable directory, current directory, system directory, PATH. Paths
-  containing a separator are used as given.
-- **`.bat`/`.cmd` files** are wrapped in `cmd.exe /d /s /c "<binary> <args>"`
+  containing a separator are used as given. On Linux a bare name is resolved
+  through `PATH` only, as `execvp` does.
+- **Arguments**: on Windows the args string goes to the child's command line
+  and is parsed by the child's own CRT. On Linux the launcher splits it into
+  argv tokens itself: whitespace separates, double quotes group text into one
+  token and are removed.
+- **`.bat`/`.cmd` files** (Windows) are wrapped in `cmd.exe /d /s /c "<binary> <args>"`
   automatically, since `CreateProcessW` cannot run them directly. Paths with
-  spaces and inner quoting are preserved.
+  spaces and inner quoting are preserved. On Linux no wrapping is needed:
+  shebang scripts run through `execvp` directly.
 - **Early exit detection**: while waiting for `ready`, the launcher notices
   if the child process dies and aborts immediately with its exit code, rather
   than waiting out the full `ready_timeout`.
-- **`working_dir`** is passed to `CreateProcessW` as the child's current
-  directory. Absolute paths are used as given; relative paths resolve against
-  the directory the launcher was started from (same rule as relative `binary`
-  paths). The directory is checked before launching, so a bad path produces a
-  clear error instead of a generic launch failure.
+- **`working_dir`** becomes the child's current directory (`CreateProcessW`
+  on Windows, `chdir` in the child on Linux). Absolute paths are used as
+  given; relative paths resolve against the directory the launcher was
+  started from (same rule as relative `binary` paths). The directory is
+  checked before launching, so a bad path produces a clear error instead of a
+  generic launch failure.
 - **`ready_contains`** narrows the HTTP check: the response must answer
   2xx/3xx *and* its body (everything after the headers) must contain the
   exact text; the response is read up to 64 KiB for the search. Useful when
@@ -151,11 +171,14 @@ escape sequences, so nested quotes can be written without escaping).
   unquotes it. `ready_contains="loaded": true` is safe (the value ends with
   `e`, so no unquoting happens); a text like `"status": "ok"` would lose its
   outer quotes, so write it as `status": "ok` instead.
-- **Console windows**: the launcher owns a console, so a `console=true`
+- **Console**: on Windows the launcher owns a console, so a `console=true`
   child gets its own separate window (`CREATE_NEW_CONSOLE`) — its output
   never intertwines with the launcher's log lines, and closing that window
   cannot take the launcher down. `console=false` children get no console at
-  all. The setting is per section; `[General] console` is only the default.
+  all (`CREATE_NO_WINDOW`). On Linux a `console=true` child inherits the
+  terminal; a `console=false` child detaches from it (new session, stdio to
+  `/dev/null`) and outlives the launcher. The setting is per section;
+  `[General] console` is only the default.
 - **Lifecycle**: `start` is one-shot — it launches the sequence and exits;
   the programs keep running. `stop` is the way to bring them down: it walks
   each recorded process tree deepest-child-first, so helper processes
@@ -167,8 +190,7 @@ escape sequences, so nested quotes can be written without escaping).
 
 ## Known limitations
 
-- Windows only (process launch, tree termination and pid identity all use
-  the Win32 API).
+- Windows and Linux only; macOS support is planned.
 - Readiness is HTTP/TCP only - no window-title checks for GUI apps.
 - No IPv6 host literals in `ready` values.
 - No `--dry-run` mode.

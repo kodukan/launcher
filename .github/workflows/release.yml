@@ -9,8 +9,17 @@ permissions:
   contents: write
 
 jobs:
-  release:
-    runs-on: windows-latest
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            asset: windows-x64
+            output: launcher.exe
+          - os: ubuntu-latest
+            asset: linux-x64
+            output: launcher
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -19,47 +28,48 @@ jobs:
         shell: pwsh
         run: |
           clang --version
-          clang launcher.c -o launcher.exe '@compile_flags.txt'
+          clang launcher.c -o '${{ matrix.output }}' '@compile_flags.txt'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: launcher-${{ matrix.asset }}
+          path: ${{ matrix.output }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: assets
 
       # Release notes are written per release; update this block for the
       # version the tag refers to.
       - name: Release notes
-        shell: pwsh
         run: |
-          @'
-          Launcher 1.1.0 — lifecycle management: `start` / `stop` / `status`.
+          cat > release-notes.md <<'EOF'
+          Launcher 1.2.0 — Linux support.
 
-          The launcher no longer only fires and forgets. `launcher start` launches the
-          sequence (one-shot, then exits) and records everything it started in
-          `launcher.state` beside the executable. `launcher stop` brings the stack down
-          in reverse launch order, walking each process tree deepest-child-first so no
-          helper processes are orphaned; `launcher status` reports what is still alive.
+          The launcher now builds and runs on Linux alongside Windows. One source file,
+          one platform layer selected with `#ifdef _WIN32`; the plain clang build works
+          unchanged on both.
 
-          **Safety**
+          **Linux platform layer**
 
-          - A recorded pid is only terminated after its process creation time is
-            re-verified, so a recycled pid is never touched.
-          - `start` refuses to run on top of a live stack (or a corrupt state file);
-            stale state files are cleaned up automatically.
-          - `stop`/`status` read the state file, not the ini — editing or moving the
-            config between start and stop breaks nothing.
-          - Processes that already exited are reported and skipped, not errors.
-
-          **CLI**
-
-          - `launcher start [--config file]`, `launcher stop`, `launcher status`
-          - `--help` / `-h` and `--version` / `-v`; a bare `launcher` prints a short
-            usage hint and exits with 1.
-          - The build switched to `SUBSYSTEM:CONSOLE`, so shells now wait for the
-            launcher and see its exit code.
-
-          **Config**
-
-          - `console` is now a per-section key; `[General] console` remains the
-            default for sections without one.
-          - `console=true` children get their own console window
-            (`CREATE_NEW_CONSOLE`) — their output never intertwines with the
-            launcher's log lines.
+          - Launch via `fork` + `execvp`: shebang scripts just work, bare names resolve
+            through `PATH`, no `.bat` wrapping needed. The `args` string is split into
+            argv tokens (double quotes group).
+          - `console=true` children inherit the terminal; `console=false` children
+            detach (new session, stdio to `/dev/null`) and outlive the launcher.
+          - Tree termination walks `/proc`: SIGTERM deepest-first, a 2 s grace period,
+            then SIGKILL for stragglers.
+          - Recycled-pid safety is preserved: the state file records the `/proc` start
+            time (clock ticks since boot) instead of a Windows creation time, and
+            `stop` re-verifies it before signalling anything.
+          - Early-exit detection uses `waitpid`; readiness probes speak plain POSIX
+            sockets — no winsock startup on Linux.
 
           **Build**
 
@@ -67,23 +77,24 @@ jobs:
           `config.h`); build with clang and the project `compile_flags.txt`:
 
           ```
-          clang launcher.c -o launcher.exe "@compile_flags.txt"
+          clang launcher.c -o launcher "@compile_flags.txt"
           ```
 
-          The console subsystem and `ws2_32.lib` come via `#pragma comment`, so no
-          extra linker flags are needed.
+          Windows still gets the console subsystem and `ws2_32.lib` via `#pragma
+          comment`; Linux needs no extra flags.
 
-          **Asset**
+          **Assets**
 
-          `launcher-v1.1.0-windows-x64.exe` — prebuilt with clang (`-O2 -std=c99`);
-          drop it next to your `launcher.ini` and run.
-          '@ | Set-Content -Path release-notes.md -Encoding utf8
+          - `launcher-v1.2.0-windows-x64.exe` — prebuilt with clang (`-O2 -std=c99`).
+          - `launcher-v1.2.0-linux-x64` — prebuilt with clang (`-O2 -std=c99`).
+          EOF
 
       - name: Create release
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
-          Copy-Item launcher.exe "launcher-$tag-windows-x64.exe"
-          gh release create $tag "launcher-$tag-windows-x64.exe" --title "Launcher $tag" --notes-file release-notes.md
+          tag="$GITHUB_REF_NAME"
+          cp "assets/launcher-windows-x64/launcher.exe" "launcher-$tag-windows-x64.exe"
+          cp "assets/launcher-linux-x64/launcher" "launcher-$tag-linux-x64"
+          gh release create "$tag" "launcher-$tag-windows-x64.exe" "launcher-$tag-linux-x64" \
+            --title "Launcher $tag" --notes-file release-notes.md

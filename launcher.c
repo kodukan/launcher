@@ -1,9 +1,11 @@
 // -----------------------------------------------------------------------------
 //
-// Launcher - 1.1.0
+// Launcher - 1.2.0
 // Copyright (C) 2026
 //
 // Starts and stops a sequence of programs defined in an INI file.
+// Platforms: Windows and Linux. One source file; the platform layer is
+// selected with #ifdef _WIN32.
 //
 // -----------------------------------------------------------------------------
 //
@@ -35,9 +37,9 @@
 // ready (HTTP health endpoint or TCP port), then sleeps an extra delay.
 //
 // Usage:
-//     launcher.exe start [--config file]   Launch the sequence, record state.
-//     launcher.exe stop                    Terminate in reverse order.
-//     launcher.exe status                  Report recorded programs.
+//     launcher start [--config file]   Launch the sequence, record state.
+//     launcher stop                    Terminate in reverse order.
+//     launcher status                  Report recorded programs.
 //
 // 'start' records every launched program (section, pid, creation time) in
 // launcher.state beside the executable. 'stop' and 'status' read that file
@@ -47,13 +49,15 @@
 //
 // Config file defaults to launcher.ini beside the executable. The file is
 // read as UTF-8 (a leading byte order mark is skipped). Binary paths and
-// arguments inside the file support full Unicode; the config, state and log
-// file paths themselves go through the ANSI file APIs.
+// arguments inside the file support full Unicode on Windows; the config,
+// state and log file paths themselves use the platform's file APIs.
 //
 // Build notes:
-//   - The console subsystem and the winsock library are requested via
-//     #pragma comment below, so a plain "clang launcher.c -o launcher.exe"
+//   - Windows: the console subsystem and the winsock library are requested
+//     via #pragma comment below, so a plain "clang launcher.c -o launcher.exe"
 //     build works with no extra flags.
+//   - Linux: a plain "clang launcher.c -o launcher" build works with no extra
+//     flags either; the platform layer is selected with #ifdef _WIN32.
 //
 // -----------------------------------------------------------------------------
 
@@ -62,10 +66,47 @@
 // deprecation warnings are disabled instead.
 #define _CRT_SECURE_NO_WARNINGS
 
+#ifdef _WIN32
+
 #include <winsock2.h> // Must precede windows.h for the winsock declarations.
 #include <ws2tcpip.h>
 #include <windows.h>
 #include <tlhelp32.h> // Process snapshots for the tree termination in 'stop'.
+
+#include <wchar.h>
+
+#define PLATFORM_MAX_PATH MAX_PATH
+#define PATH_CHAR         '\\'
+
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(linker, "/SUBSYSTEM:CONSOLE")
+
+#else // POSIX (Linux)
+
+// -std=c99 hides the POSIX declarations unless a feature test macro is set
+// before the first system include.
+#define _POSIX_C_SOURCE 200809L
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define PLATFORM_MAX_PATH PATH_MAX
+#define PATH_CHAR         '/'
+
+#endif
 
 #include <stdarg.h>
 #include <stdbool.h>
@@ -73,16 +114,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <wchar.h>
 
 #define BUFFER_IMPLEMENTATION
 #define CONFIG_IMPLEMENTATION
 #include "config.h"
 
-#pragma comment(lib, "ws2_32.lib")
-#pragma comment(linker, "/SUBSYSTEM:CONSOLE")
-
-#define LAUNCHER_VERSION "1.1.0"
+#define LAUNCHER_VERSION "1.2.0"
 
 #define DEFAULT_CONFIG_FILE_NAME "launcher.ini"
 #define STATE_FILE_NAME          "launcher.state"
@@ -91,6 +128,7 @@
 #define READY_POLL_INTERVAL_MS   250
 #define PROBE_ATTEMPT_TIMEOUT_MS 1000
 #define DEFAULT_READY_TIMEOUT_MS 30000
+#define STOP_GRACE_PERIOD_MS     2000 // Grace between SIGTERM and SIGKILL in 'stop'.
 
 #define MAX_HOST_SIZE            256
 #define MAX_URL_PATH_SIZE        512
@@ -136,7 +174,10 @@ typedef struct section_list_t {
 typedef struct state_entry_t {
     char section[MAX_STATE_SECTION_SIZE + 1];
     uint32_t pid;
-    uint64_t creation_time; // FILETIME packed into 64 bits.
+    // Process creation stamp, recorded by 'start' and re-verified by 'stop'
+    // and 'status': FILETIME packed into 64 bits on Windows, the /proc
+    // start-time field (clock ticks since boot) on Linux.
+    uint64_t creation_time;
 } state_entry_t;
 
 typedef struct state_entry_list_t {
@@ -220,16 +261,37 @@ static void log_close(void)
     }
 }
 
+// Local wall-clock stamp with millisecond resolution, as used by log_line.
+static void local_time_stamp(char* out, size_t out_capacity)
+{
+#ifdef _WIN32
+    SYSTEMTIME time = { 0 };
+    GetLocalTime(&time);
+    snprintf(out, out_capacity, "%04u-%02u-%02u %02u:%02u:%02u.%03u", (unsigned)time.wYear, (unsigned)time.wMonth,
+             (unsigned)time.wDay, (unsigned)time.wHour, (unsigned)time.wMinute, (unsigned)time.wSecond,
+             (unsigned)time.wMilliseconds);
+#else
+    struct timespec now = { 0 };
+    clock_gettime(CLOCK_REALTIME, &now);
+
+    struct tm local_time = { 0 };
+    localtime_r(&now.tv_sec, &local_time);
+
+    snprintf(out, out_capacity, "%04d-%02d-%02d %02d:%02d:%02d.%03u", (local_time.tm_year + 1900),
+             (local_time.tm_mon + 1), (local_time.tm_mday), (local_time.tm_hour), (local_time.tm_min),
+             (local_time.tm_sec), (unsigned)(now.tv_nsec / 1000000));
+#endif
+}
+
 static void log_line(const char* fmt, ...)
 {
     if (g_logging_enabled == false) return;
 
-    SYSTEMTIME time = { 0 };
-    GetLocalTime(&time);
+    char stamp[48] = { 0 };
+    local_time_stamp(stamp, sizeof(stamp));
 
-    char prefix[48] = { 0 };
-    sprintf(prefix, "[%04u-%02u-%02u %02u:%02u:%02u.%03u] ", (unsigned)time.wYear, (unsigned)time.wMonth, (unsigned)time.wDay,
-            (unsigned)time.wHour, (unsigned)time.wMinute, (unsigned)time.wSecond, (unsigned)time.wMilliseconds);
+    char prefix[64] = { 0 };
+    sprintf(prefix, "[%s] ", stamp);
 
     char message[MAX_LOG_MESSAGE_SIZE] = { 0 };
     va_list args;
@@ -282,7 +344,9 @@ static void report(const char* fmt, ...)
 
 static bool get_exe_directory(char* out_path, size_t out_capacity)
 {
-    char path[MAX_PATH] = { 0 };
+    char path[PLATFORM_MAX_PATH] = { 0 };
+
+#ifdef _WIN32
     DWORD length = GetModuleFileNameA(NULL, path, (DWORD)sizeof(path));
     if ((length == 0) || (length >= sizeof(path))) return false;
 
@@ -290,6 +354,15 @@ static bool get_exe_directory(char* out_path, size_t out_capacity)
     if (slash == NULL) slash = strrchr(path, '/');
     if (slash == NULL) return false;
     *slash = '\0';
+#else
+    ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
+    if (length <= 0) return false;
+    path[length] = '\0';
+
+    char* slash = strrchr(path, '/');
+    if (slash == NULL) return false;
+    *slash = '\0';
+#endif
 
     if (strlen(path) >= out_capacity) return false;
     memcpy(out_path, path, strlen(path) + 1);
@@ -303,10 +376,31 @@ static bool build_path(const char* directory, const char* file_name, char* out_p
     if (((directory_len + 1) + file_name_len + 1) > out_capacity) return false;
 
     memcpy(out_path, directory, directory_len);
-    out_path[directory_len] = '\\';
+    out_path[directory_len] = PATH_CHAR;
     memcpy(out_path + directory_len + 1, file_name, file_name_len);
     out_path[directory_len + 1 + file_name_len] = '\0';
     return true;
+}
+
+// True when the path exists as a regular file (not a directory).
+static bool platform_file_exists(const char* path)
+{
+#ifdef _WIN32
+    DWORD attributes = GetFileAttributesA(path);
+    return ((attributes != INVALID_FILE_ATTRIBUTES) && ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0));
+#else
+    struct stat info = { 0 };
+    return ((stat(path, &info) == 0) && (S_ISREG(info.st_mode) != false));
+#endif
+}
+
+static void platform_file_delete(const char* path)
+{
+#ifdef _WIN32
+    DeleteFileA(path);
+#else
+    remove(path);
+#endif
 }
 
 static bool parse_uint16(const char* text, size_t text_size, uint16_t* out_value)
@@ -398,19 +492,23 @@ static bool parse_ready_spec(const char* text, ready_spec_t* out_spec)
     return true;
 }
 
-static bool set_socket_non_blocking(SOCKET socket_handle)
+// -----------------------------------------------------------------------------
+// Socket layer: the ready probes speak plain TCP/HTTP, so the probe code is
+// shared; only these small hooks differ between winsock and POSIX.
+// -----------------------------------------------------------------------------
+
+#ifdef _WIN32
+
+typedef SOCKET platform_socket_t;
+#define PLATFORM_INVALID_SOCKET INVALID_SOCKET
+
+static bool platform_socket_set_non_blocking(platform_socket_t socket_handle, bool enable)
 {
-    u_long non_blocking = 1;
-    return (ioctlsocket(socket_handle, FIONBIO, &non_blocking) == 0);
+    u_long mode = (enable != false) ? 1 : 0;
+    return (ioctlsocket(socket_handle, FIONBIO, &mode) == 0);
 }
 
-static bool set_socket_blocking(SOCKET socket_handle)
-{
-    u_long blocking = 0;
-    return (ioctlsocket(socket_handle, FIONBIO, &blocking) == 0);
-}
-
-static bool set_socket_timeout(SOCKET socket_handle, int32_t timeout_ms)
+static bool platform_socket_set_timeout(platform_socket_t socket_handle, int32_t timeout_ms)
 {
     DWORD timeout = (DWORD)timeout_ms;
     if ((setsockopt(socket_handle, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof(timeout)) != 0) ||
@@ -419,7 +517,144 @@ static bool set_socket_timeout(SOCKET socket_handle, int32_t timeout_ms)
     return true;
 }
 
-static SOCKET ready_connect(const ready_spec_t* spec, int32_t timeout_ms)
+static void platform_socket_close(platform_socket_t socket_handle)
+{
+    closesocket(socket_handle);
+}
+
+// True right after a non-blocking connect that did not complete yet: the
+// normal in-progress case, not a real error.
+static bool platform_socket_connect_pending(void)
+{
+    return (WSAGetLastError() == WSAEWOULDBLOCK);
+}
+
+// Waits for a pending non-blocking connect to settle; true when it completed
+// without error.
+static bool platform_socket_connect_wait(platform_socket_t socket_handle, int32_t timeout_ms)
+{
+    fd_set write_set;
+    FD_ZERO(&write_set);
+    FD_SET(socket_handle, &write_set);
+
+    struct timeval timeout = { 0 };
+    timeout.tv_sec = timeout_ms / 1000;
+    timeout.tv_usec = (timeout_ms % 1000) * 1000;
+
+    int selected = select(0, NULL, &write_set, NULL, &timeout);
+    if ((selected == SOCKET_ERROR) && (WSAGetLastError() != WSAEINTR)) selected = 0;
+    if (selected <= 0) return false;
+
+    int socket_error = 0;
+    int error_size = sizeof(socket_error);
+    if ((getsockopt(socket_handle, SOL_SOCKET, SO_ERROR, (char*)&socket_error, &error_size) != 0) ||
+        (socket_error != 0))
+        return false;
+    return true;
+}
+
+static bool platform_socket_send(platform_socket_t socket_handle, const char* data, size_t size)
+{
+    return (send(socket_handle, data, (int)size, 0) != SOCKET_ERROR);
+}
+
+static int platform_socket_recv(platform_socket_t socket_handle, char* buffer, size_t size)
+{
+    return recv(socket_handle, buffer, (int)size, 0);
+}
+
+#else // POSIX
+
+typedef int platform_socket_t;
+#define PLATFORM_INVALID_SOCKET (-1)
+
+static bool platform_socket_set_non_blocking(platform_socket_t socket_handle, bool enable)
+{
+    int flags = fcntl(socket_handle, F_GETFL, 0);
+    if (flags == -1) return false;
+
+    if (enable != false)
+        flags |= O_NONBLOCK;
+    else
+        flags &= ~O_NONBLOCK;
+
+    return (fcntl(socket_handle, F_SETFL, flags) == 0);
+}
+
+static bool platform_socket_set_timeout(platform_socket_t socket_handle, int32_t timeout_ms)
+{
+    struct timeval timeout = { 0 };
+    timeout.tv_sec = timeout_ms / 1000;
+    timeout.tv_usec = (timeout_ms % 1000) * 1000;
+
+    if ((setsockopt(socket_handle, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0) ||
+        (setsockopt(socket_handle, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0))
+        return false;
+    return true;
+}
+
+static void platform_socket_close(platform_socket_t socket_handle)
+{
+    close(socket_handle);
+}
+
+static bool platform_socket_connect_pending(void)
+{
+    return (errno == EINPROGRESS);
+}
+
+static bool platform_socket_connect_wait(platform_socket_t socket_handle, int32_t timeout_ms)
+{
+    fd_set write_set;
+    FD_ZERO(&write_set);
+    FD_SET(socket_handle, &write_set);
+
+    struct timeval timeout = { 0 };
+    timeout.tv_sec = timeout_ms / 1000;
+    timeout.tv_usec = (timeout_ms % 1000) * 1000;
+
+    int selected = select(socket_handle + 1, NULL, &write_set, NULL, &timeout);
+    if ((selected < 0) && (errno != EINTR)) selected = 0;
+    if (selected <= 0) return false;
+
+    int socket_error = 0;
+    socklen_t error_size = sizeof(socket_error);
+    if ((getsockopt(socket_handle, SOL_SOCKET, SO_ERROR, &socket_error, &error_size) != 0) || (socket_error != 0))
+        return false;
+    return true;
+}
+
+static bool platform_socket_send(platform_socket_t socket_handle, const char* data, size_t size)
+{
+    return (send(socket_handle, data, size, 0) >= 0);
+}
+
+static int platform_socket_recv(platform_socket_t socket_handle, char* buffer, size_t size)
+{
+    return (int)recv(socket_handle, buffer, size, 0);
+}
+
+#endif
+
+// Winsock needs explicit startup and cleanup; POSIX sockets do not.
+static bool platform_socket_startup(void)
+{
+#ifdef _WIN32
+    WSADATA wsa_data = { 0 };
+    return (WSAStartup(MAKEWORD(2, 2), &wsa_data) == 0);
+#else
+    return true;
+#endif
+}
+
+static void platform_socket_cleanup(void)
+{
+#ifdef _WIN32
+    WSACleanup();
+#endif
+}
+
+static platform_socket_t ready_connect(const ready_spec_t* spec, int32_t timeout_ms)
 {
     struct addrinfo hints = { 0 };
     hints.ai_family = AF_UNSPEC;
@@ -430,45 +665,26 @@ static SOCKET ready_connect(const ready_spec_t* spec, int32_t timeout_ms)
     sprintf(port_text, "%u", (unsigned)spec->port);
 
     struct addrinfo* results = NULL;
-    if (getaddrinfo(spec->host, port_text, &hints, &results) != 0) return INVALID_SOCKET;
+    if (getaddrinfo(spec->host, port_text, &hints, &results) != 0) return PLATFORM_INVALID_SOCKET;
 
-    SOCKET connected = INVALID_SOCKET;
+    platform_socket_t connected = PLATFORM_INVALID_SOCKET;
     for (struct addrinfo* candidate = results; candidate != NULL; candidate = candidate->ai_next)
     {
-        SOCKET socket_handle = socket(candidate->ai_family, candidate->ai_socktype, candidate->ai_protocol);
-        if (socket_handle == INVALID_SOCKET) continue;
+        platform_socket_t socket_handle = socket(candidate->ai_family, candidate->ai_socktype, candidate->ai_protocol);
+        if (socket_handle == PLATFORM_INVALID_SOCKET) continue;
 
-        if (set_socket_non_blocking(socket_handle) == false)
+        if (platform_socket_set_non_blocking(socket_handle, true) == false)
         {
-            closesocket(socket_handle);
+            platform_socket_close(socket_handle);
             continue;
         }
 
-        int connect_result = connect(socket_handle, candidate->ai_addr, (int)candidate->ai_addrlen);
+        int connect_result = connect(socket_handle, candidate->ai_addr, (socklen_t)candidate->ai_addrlen);
         bool established = (connect_result == 0);
 
-        if ((connect_result != 0) && (WSAGetLastError() == WSAEWOULDBLOCK))
+        if ((connect_result != 0) && (platform_socket_connect_pending() != false))
         {
-            fd_set write_set;
-            FD_ZERO(&write_set);
-            FD_SET(socket_handle, &write_set);
-
-            struct timeval timeout = { 0 };
-            timeout.tv_sec = timeout_ms / 1000;
-            timeout.tv_usec = (timeout_ms % 1000) * 1000;
-
-            int selected = select(0, NULL, &write_set, NULL, &timeout);
-            if ((selected == SOCKET_ERROR) && (WSAGetLastError() != WSAEINTR)) selected = 0;
-            if (selected > 0)
-            {
-                int socket_error = 0;
-                int error_size = sizeof(socket_error);
-                if ((getsockopt(socket_handle, SOL_SOCKET, SO_ERROR, (char*)&socket_error, &error_size) == 0) &&
-                    (socket_error == 0))
-                {
-                    established = true;
-                }
-            }
+            established = platform_socket_connect_wait(socket_handle, timeout_ms);
         }
 
         if (established != false)
@@ -477,7 +693,7 @@ static SOCKET ready_connect(const ready_spec_t* spec, int32_t timeout_ms)
             break;
         }
 
-        closesocket(socket_handle);
+        platform_socket_close(socket_handle);
     }
 
     freeaddrinfo(results);
@@ -486,12 +702,13 @@ static SOCKET ready_connect(const ready_spec_t* spec, int32_t timeout_ms)
 
 static bool ready_probe_http(const ready_spec_t* spec, const char* contains)
 {
-    SOCKET socket_handle = ready_connect(spec, PROBE_ATTEMPT_TIMEOUT_MS);
-    if (socket_handle == INVALID_SOCKET) return false;
+    platform_socket_t socket_handle = ready_connect(spec, PROBE_ATTEMPT_TIMEOUT_MS);
+    if (socket_handle == PLATFORM_INVALID_SOCKET) return false;
 
-    if ((set_socket_blocking(socket_handle) == false) || (set_socket_timeout(socket_handle, PROBE_ATTEMPT_TIMEOUT_MS) == false))
+    if ((platform_socket_set_non_blocking(socket_handle, false) == false) ||
+        (platform_socket_set_timeout(socket_handle, PROBE_ATTEMPT_TIMEOUT_MS) == false))
     {
-        closesocket(socket_handle);
+        platform_socket_close(socket_handle);
         return false;
     }
 
@@ -512,9 +729,9 @@ static bool ready_probe_http(const ready_spec_t* spec, const char* contains)
             "\r\n",
             path, host_header);
 
-    if (send(socket_handle, request, (int)strlen(request), 0) == SOCKET_ERROR)
+    if (platform_socket_send(socket_handle, request, strlen(request)) == false)
     {
-        closesocket(socket_handle);
+        platform_socket_close(socket_handle);
         return false;
     }
 
@@ -527,7 +744,7 @@ static bool ready_probe_http(const ready_spec_t* spec, const char* contains)
     while (line_length < (sizeof(line) - 1))
     {
         char c = '\0';
-        int received = recv(socket_handle, &c, 1, 0);
+        int received = platform_socket_recv(socket_handle, &c, 1);
         if (received <= 0) break;
         line[line_length++] = c;
         if ((line_length >= 2) && (line[line_length - 2] == '\r') && (line[line_length - 1] == '\n'))
@@ -548,13 +765,14 @@ static bool ready_probe_http(const ready_spec_t* spec, const char* contains)
     {
         while (response_size < (sizeof(response) - 1))
         {
-            int received = recv(socket_handle, response + response_size, (sizeof(response) - 1) - response_size, 0);
+            int received =
+                platform_socket_recv(socket_handle, response + response_size, (sizeof(response) - 1) - response_size);
             if (received <= 0) break; // Closed, timed out or errored: keep what arrived.
             response_size += (size_t)received;
         }
     }
 
-    closesocket(socket_handle);
+    platform_socket_close(socket_handle);
     if (line_complete == false) return false;
 
     // Expected shape: "HTTP/1.x NNN reason". The status code is the first
@@ -588,30 +806,217 @@ static bool ready_probe_http(const ready_spec_t* spec, const char* contains)
 
 static bool ready_probe_tcp(const ready_spec_t* spec, int32_t timeout_ms)
 {
-    SOCKET socket_handle = ready_connect(spec, timeout_ms);
-    if (socket_handle == INVALID_SOCKET) return false;
+    platform_socket_t socket_handle = ready_connect(spec, timeout_ms);
+    if (socket_handle == PLATFORM_INVALID_SOCKET) return false;
 
-    closesocket(socket_handle);
+    platform_socket_close(socket_handle);
     return true;
 }
 
-static bool process_is_alive(HANDLE process_handle)
+// -----------------------------------------------------------------------------
+// Process layer: handles on Windows, pids on POSIX.
+// -----------------------------------------------------------------------------
+
+#ifdef _WIN32
+
+typedef HANDLE process_handle_t;
+#define PROCESS_HANDLE_NULL NULL
+
+static uint64_t pack_filetime(const FILETIME* file_time)
 {
-    DWORD exit_code = 0;
-    if (GetExitCodeProcess(process_handle, &exit_code) == false) return false;
-    return (exit_code == STILL_ACTIVE);
+    return ((uint64_t)file_time->dwHighDateTime << 32) | (uint64_t)file_time->dwLowDateTime;
 }
 
-static ready_result_t wait_for_ready(const program_t* program, HANDLE process_handle, ULONGLONG* out_elapsed_ms)
+// The state file's creation stamp: the process creation time.
+static uint32_t process_get_id(process_handle_t process_handle)
 {
-    ULONGLONG start = GetTickCount64();
-    ULONGLONG deadline = start + (ULONGLONG)program->ready_timeout_ms;
+    return GetProcessId(process_handle);
+}
+
+static bool process_record_creation(process_handle_t process_handle, uint64_t* out_creation)
+{
+    FILETIME creation = { 0 };
+    FILETIME exit_time = { 0 };
+    FILETIME kernel_time = { 0 };
+    FILETIME user_time = { 0 };
+    if (GetProcessTimes(process_handle, &creation, &exit_time, &kernel_time, &user_time) == false) return false;
+
+    *out_creation = pack_filetime(&creation);
+    return true;
+}
+
+static void process_release(process_handle_t process_handle)
+{
+    CloseHandle(process_handle);
+}
+
+#else
+
+typedef uint32_t process_handle_t; // The child's pid.
+#define PROCESS_HANDLE_NULL ((uint32_t)0)
+
+// Reads /proc/<pid>/stat and extracts the fields the launcher needs: the
+// state character, the parent pid, and the start time in clock ticks since
+// boot. The comment field is parenthesized and may contain spaces and
+// parentheses, so field parsing starts after the last ')'.
+static bool proc_stat_read(uint32_t pid, char* out_state, uint32_t* out_ppid, uint64_t* out_starttime)
+{
+    char path[64];
+    sprintf(path, "/proc/%lu/stat", (unsigned long)pid);
+
+    FILE* file = fopen(path, "r");
+    if (file == NULL) return false;
+
+    char contents[2048] = { 0 };
+    size_t read_size = fread(contents, 1, (sizeof(contents) - 1), file);
+    fclose(file);
+    contents[read_size] = '\0';
+
+    char* comm_end = strrchr(contents, ')');
+    if (comm_end == NULL) return false;
+
+    // Fields after the comment: 1 = state, 2 = ppid, 20 = starttime
+    // (field 22 of the full /proc/<pid>/stat layout).
+    char* ptr = comm_end + 1;
+    char state = '\0';
+    unsigned long ppid_value = 0;
+    unsigned long long starttime_value = 0;
+    int field = 0;
+
+    while ((field < 20) && (*ptr != '\0'))
+    {
+        while ((*ptr != '\0') && (*ptr == ' ')) ++ptr;
+        if (*ptr == '\0') break;
+
+        ++field;
+
+        if (field == 1)
+        {
+            state = *ptr;
+            while ((*ptr != '\0') && (*ptr != ' ')) ++ptr;
+        }
+        else if (field == 2)
+        {
+            ppid_value = strtoul(ptr, &ptr, 10);
+        }
+        else if (field == 20)
+        {
+            starttime_value = strtoull(ptr, &ptr, 10);
+        }
+        else
+        {
+            while ((*ptr != '\0') && (*ptr != ' ')) ++ptr;
+        }
+    }
+
+    if ((state == '\0') || (field < 20)) return false;
+
+    *out_state = state;
+    *out_ppid = (uint32_t)ppid_value;
+    *out_starttime = starttime_value;
+    return true;
+}
+
+static uint32_t process_get_id(process_handle_t process_handle)
+{
+    return process_handle; // The handle is the pid.
+}
+
+// The state file's creation stamp: the /proc start time, in clock ticks
+// since boot. It identifies the process instance, so a recycled pid is
+// detected exactly like the Windows creation time does.
+static bool process_record_creation(process_handle_t process_handle, uint64_t* out_creation)
+{
+    char state = '\0';
+    uint32_t ppid = 0;
+    uint64_t starttime = 0;
+
+    if (proc_stat_read(process_handle, &state, &ppid, &starttime) == false) return false;
+
+    *out_creation = starttime;
+    return true;
+}
+
+static void process_release(process_handle_t process_handle)
+{
+    // The pid needs no release. The child outlives the launcher and is
+    // reparented when the launcher exits.
+    (void)process_handle;
+}
+
+#endif
+
+// Monotonic milliseconds, for timeouts and elapsed-time reporting.
+static uint64_t platform_now_ms(void)
+{
+#ifdef _WIN32
+    return GetTickCount64();
+#else
+    struct timespec now = { 0 };
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return ((uint64_t)now.tv_sec * 1000ULL) + ((uint64_t)now.tv_nsec / 1000000ULL);
+#endif
+}
+
+static void platform_sleep_ms(uint32_t milliseconds)
+{
+#ifdef _WIN32
+    Sleep((DWORD)milliseconds);
+#else
+    struct timespec delay = { 0 };
+    delay.tv_sec = (time_t)(milliseconds / 1000);
+    delay.tv_nsec = (long)(milliseconds % 1000) * 1000000L;
+
+    // nanosleep leaves the remaining time in the second argument on EINTR.
+    while (nanosleep(&delay, &delay) == -1)
+    {
+        if (errno != EINTR) break;
+    }
+#endif
+}
+
+// True when the process has exited; exit_code_out receives the exit code
+// when the platform can provide one.
+static bool process_has_exited(process_handle_t process_handle, unsigned long* out_exit_code)
+{
+#ifdef _WIN32
+    DWORD exit_code = 0;
+    if (GetExitCodeProcess(process_handle, &exit_code) == false) return true; // Cannot tell; treat as gone.
+    *out_exit_code = (unsigned long)exit_code;
+    return (exit_code != STILL_ACTIVE);
+#else
+    int status = 0;
+    pid_t waited = waitpid((pid_t)process_handle, &status, WNOHANG);
+
+    if (waited == 0) return false; // Still running.
+
+    if (waited == (pid_t)process_handle)
+    {
+        *out_exit_code = (WIFEXITED(status) != false) ? (unsigned long)WEXITSTATUS(status)
+                                                      : (128UL + (unsigned long)WTERMSIG(status));
+        return true;
+    }
+
+    // ECHILD: already reaped or not a child of this process; cannot tell,
+    // treat as gone.
+    *out_exit_code = 255;
+    return true;
+#endif
+}
+
+static ready_result_t wait_for_ready(const program_t* program, process_handle_t process_handle,
+                                     uint64_t* out_elapsed_ms, unsigned long* out_exit_code)
+{
+    uint64_t start = platform_now_ms();
+    uint64_t deadline = start + (uint64_t)program->ready_timeout_ms;
 
     while (true)
     {
-        if (process_is_alive(process_handle) == false)
+        unsigned long exit_code = 0;
+        if (process_has_exited(process_handle, &exit_code) != false)
         {
-            *out_elapsed_ms = GetTickCount64() - start;
+            *out_elapsed_ms = platform_now_ms() - start;
+            *out_exit_code = exit_code;
             return READY_RESULT_PROCESS_EXITED;
         }
 
@@ -623,22 +1028,25 @@ static ready_result_t wait_for_ready(const program_t* program, HANDLE process_ha
 
         if (ready != false)
         {
-            *out_elapsed_ms = GetTickCount64() - start;
+            *out_elapsed_ms = platform_now_ms() - start;
             return READY_RESULT_READY;
         }
 
-        ULONGLONG now = GetTickCount64();
+        uint64_t now = platform_now_ms();
         if (now >= deadline)
         {
             *out_elapsed_ms = now - start;
             return READY_RESULT_TIMEOUT;
         }
 
-        ULONGLONG remaining = deadline - now;
-        DWORD sleep_ms = (remaining < (ULONGLONG)READY_POLL_INTERVAL_MS) ? (DWORD)remaining : (DWORD)READY_POLL_INTERVAL_MS;
-        Sleep(sleep_ms);
+        uint64_t remaining = deadline - now;
+        uint32_t sleep_ms =
+            (remaining < (uint64_t)READY_POLL_INTERVAL_MS) ? (uint32_t)remaining : (uint32_t)READY_POLL_INTERVAL_MS;
+        platform_sleep_ms(sleep_ms);
     }
 }
+
+#ifdef _WIN32
 
 static wchar_t* utf8_to_wide(const char* utf8)
 {
@@ -681,9 +1089,9 @@ static wchar_t* quote_if_needed(const wchar_t* text)
 // directly, so they are wrapped as cmd.exe /d /s /c "<binary> <args>". The /s
 // switch makes cmd strip exactly the outer quote pair, preserving the inner
 // quoting of the binary path and arguments.
-static bool launch_program(const program_t* program, HANDLE* out_process_handle)
+static bool launch_program(const program_t* program, process_handle_t* out_process_handle)
 {
-    *out_process_handle = NULL;
+    *out_process_handle = PROCESS_HANDLE_NULL;
 
     bool is_script = (text_ends_with_ignore_case(program->binary, ".bat") != false) ||
                      (text_ends_with_ignore_case(program->binary, ".cmd") != false);
@@ -855,6 +1263,251 @@ static bool launch_program(const program_t* program, HANDLE* out_process_handle)
     *out_process_handle = process_info.hProcess;
     return true;
 }
+
+#else // POSIX (Linux)
+
+// Splits an args string into tokens. Tokens are separated by spaces and
+// tabs; double quotes group text into one token and are removed. Windows
+// hands the args string to the child's CRT, which parses it with its own
+// rules; on POSIX the launcher does the splitting itself. The tokens point
+// into one allocated copy, returned through out_copy.
+static bool tokenize_args(const char* text, char*** out_argv, char** out_copy, size_t* out_count)
+{
+    *out_argv = NULL;
+    *out_copy = NULL;
+    *out_count = 0;
+
+    if ((text == NULL) || (*text == '\0')) return true;
+
+    char* copy = strdup(text);
+    if (copy == NULL) return false;
+
+    size_t capacity = 8;
+    char** argv = (char**)malloc(capacity * sizeof(char*));
+    if (argv == NULL)
+    {
+        free(copy);
+        return false;
+    }
+
+    size_t count = 0;
+    char* ptr = copy;
+
+    while (*ptr != '\0')
+    {
+        while ((*ptr == ' ') || (*ptr == '\t')) ++ptr;
+        if (*ptr == '\0') break;
+
+        if (count == capacity)
+        {
+            size_t next_capacity = capacity * 2;
+            char** resized = (char**)realloc(argv, next_capacity * sizeof(char*));
+            if (resized == NULL)
+            {
+                free(argv);
+                free(copy);
+                return false;
+            }
+            argv = resized;
+            capacity = next_capacity;
+        }
+
+        argv[count] = ptr;
+        ++count;
+
+        // Scan the token to its end, removing double quotes in place.
+        bool in_quotes = false;
+        char* read = ptr;
+        char* write = ptr;
+        while (*read != '\0')
+        {
+            char c = *read;
+            if (c == '"')
+            {
+                in_quotes = !in_quotes;
+                ++read;
+                continue;
+            }
+            if (((c == ' ') || (c == '\t')) && (in_quotes == false)) break;
+            *write++ = c;
+            ++read;
+        }
+        *write = '\0';
+        ptr = read;
+    }
+
+    // Room for the NULL terminator execvp expects.
+    if (count == capacity)
+    {
+        char** resized = (char**)realloc(argv, (capacity + 1) * sizeof(char*));
+        if (resized == NULL)
+        {
+            free(argv);
+            free(copy);
+            return false;
+        }
+        argv = resized;
+    }
+    argv[count] = NULL;
+
+    *out_argv = argv;
+    *out_copy = copy;
+    *out_count = count;
+    return true;
+}
+
+// The child reports exec failures back through a pipe whose write end is
+// closed on exec: EOF means the exec succeeded, data means it failed.
+static bool launch_program(const program_t* program, process_handle_t* out_process_handle)
+{
+    *out_process_handle = PROCESS_HANDLE_NULL;
+
+    // Check the working directory up front so a bad path produces a clear
+    // error instead of a failure buried in the child.
+    if ((program->working_dir != NULL) && (*program->working_dir != '\0'))
+    {
+        struct stat dir_info = { 0 };
+        if ((stat(program->working_dir, &dir_info) != 0) || (S_ISDIR(dir_info.st_mode) == false))
+        {
+            error_line("section '%s': working_dir does not exist or is not a directory: '%s'", program->section,
+                       program->working_dir);
+            return false;
+        }
+    }
+
+    char* tokens_copy = NULL;
+    char** tokens = NULL;
+    size_t token_count = 0;
+    bool has_args = ((program->args != NULL) && (*program->args != '\0'));
+
+    if ((has_args != false) && (tokenize_args(program->args, &tokens, &tokens_copy, &token_count) == false))
+    {
+        error_line("out of memory while launching '%s'", program->section);
+        return false;
+    }
+
+    // argv[0] is the program name, matching what the Windows command line
+    // implies; execvp resolves bare names through PATH.
+    char** argv = (char**)malloc((token_count + 2) * sizeof(char*));
+    if (argv == NULL)
+    {
+        free(tokens);
+        free(tokens_copy);
+        error_line("out of memory while launching '%s'", program->section);
+        return false;
+    }
+
+    argv[0] = (char*)program->binary;
+    for (size_t i = 0; i < token_count; ++i) argv[i + 1] = tokens[i];
+    argv[token_count + 1] = NULL;
+
+    int error_pipe[2] = { -1, -1 };
+    if (pipe(error_pipe) != 0)
+    {
+        error_line("cannot create the launch error pipe for '%s'", program->section);
+        free(argv);
+        free(tokens);
+        free(tokens_copy);
+        return false;
+    }
+
+    if (fcntl(error_pipe[1], F_SETFD, FD_CLOEXEC) == -1)
+    {
+        error_line("cannot mark the launch error pipe close-on-exec for '%s'", program->section);
+        close(error_pipe[0]);
+        close(error_pipe[1]);
+        free(argv);
+        free(tokens);
+        free(tokens_copy);
+        return false;
+    }
+
+    pid_t child = fork();
+    if (child == -1)
+    {
+        error_line("failed to fork for '%s': %s", program->section, strerror(errno));
+        close(error_pipe[0]);
+        close(error_pipe[1]);
+        free(argv);
+        free(tokens);
+        free(tokens_copy);
+        return false;
+    }
+
+    if (child == 0)
+    {
+        // Child. The read end is useless here; the write end stays open only
+        // long enough to report an exec failure.
+        close(error_pipe[0]);
+
+        if ((program->working_dir != NULL) && (*program->working_dir != '\0'))
+        {
+            if (chdir(program->working_dir) != 0)
+            {
+                char message[256];
+                sprintf(message, "chdir: %s", strerror(errno));
+                ssize_t written = write(error_pipe[1], message, strlen(message));
+                (void)written;
+                _exit(127);
+            }
+        }
+
+        if (program->console == false)
+        {
+            // Detached: a new session, so the child outlives the launcher and
+            // a closing terminal, and no stdio at all.
+            setsid();
+
+            int null_fd = open("/dev/null", O_RDWR);
+            if (null_fd != -1)
+            {
+                dup2(null_fd, STDIN_FILENO);
+                dup2(null_fd, STDOUT_FILENO);
+                dup2(null_fd, STDERR_FILENO);
+                if (null_fd > STDERR_FILENO) close(null_fd);
+            }
+        }
+
+        execvp(program->binary, argv);
+
+        char message[256];
+        sprintf(message, "exec: %s", strerror(errno));
+        ssize_t written = write(error_pipe[1], message, strlen(message));
+        (void)written;
+        _exit(127);
+    }
+
+    // Parent. The child has its own copy of the argv arrays, so they can be
+    // released right away.
+    close(error_pipe[1]);
+
+    char error_message[256] = { 0 };
+    ssize_t received = read(error_pipe[0], error_message, sizeof(error_message) - 1);
+    close(error_pipe[0]);
+
+    free(argv);
+    free(tokens);
+    free(tokens_copy);
+
+    if (received > 0)
+    {
+        error_message[received] = '\0'; // read does not terminate; belt and braces.
+        error_line("failed to launch '%s' (%s): %s", program->section, program->binary, error_message);
+        return false;
+    }
+
+    if (received < 0)
+    {
+        error_line("failed to launch '%s' (%s): %s", program->section, program->binary, strerror(errno));
+        return false;
+    }
+
+    // EOF: the child exec'd successfully.
+    *out_process_handle = (process_handle_t)child;
+    return true;
+}
+
+#endif
 
 static bool section_list_add(section_list_t* list, const char* name)
 {
@@ -1056,11 +1709,6 @@ static void program_list_destroy(program_list_t* list)
 // order:  section|pid|creation-time
 // -----------------------------------------------------------------------------
 
-static uint64_t pack_filetime(const FILETIME* file_time)
-{
-    return ((uint64_t)file_time->dwHighDateTime << 32) | (uint64_t)file_time->dwLowDateTime;
-}
-
 static bool state_entry_list_add(state_entry_list_t* list, const char* section, uint32_t pid, uint64_t creation_time)
 {
     if (list->count == list->capacity)
@@ -1148,6 +1796,8 @@ static bool state_load(const char* state_path, state_entry_list_t* out_entries)
     if (result == false) state_entry_list_destroy(out_entries);
     return result;
 }
+
+#ifdef _WIN32
 
 // True when the pid currently belongs to a process created at creation_time.
 // A dead pid, or one Windows has recycled for a newer process, returns false,
@@ -1245,13 +1895,168 @@ static bool kill_process_tree(uint32_t pid)
     return result;
 }
 
+#else // POSIX
+
+// True when the pid currently belongs to a process created at creation_time.
+// A dead or zombie pid, or one the kernel has recycled for a newer process,
+// returns false, so 'stop' never terminates something 'start' did not launch.
+static bool recorded_process_is_alive(uint32_t pid, uint64_t creation_time)
+{
+    char state = '\0';
+    uint32_t ppid = 0;
+    uint64_t starttime = 0;
+
+    if (proc_stat_read(pid, &state, &ppid, &starttime) == false) return false;
+    if (state == 'Z') return false; // A zombie is finished; terminating it means nothing.
+
+    return (starttime == creation_time);
+}
+
+// Appends pid to the tree list, then every one of its children, recursively.
+// A parent always lands in the list before its descendants, so walking the
+// list backwards reaches the deepest processes first.
+static void tree_append(uint32_t pid, const uint32_t* all_pids, const uint32_t* all_ppids, size_t pair_count,
+                        uint32_t** out_pids, size_t* out_count, size_t out_capacity)
+{
+    if (*out_count >= out_capacity) return;
+
+    (*out_pids)[*out_count] = pid;
+    *out_count += 1;
+
+    for (size_t i = 0; i < pair_count; ++i)
+    {
+        if (all_ppids[i] == pid)
+        {
+            tree_append(all_pids[i], all_pids, all_ppids, pair_count, out_pids, out_count, out_capacity);
+        }
+    }
+}
+
+// Collects the whole process tree rooted at root_pid into a flat list
+// (parents before children), by walking /proc once for every (pid, ppid)
+// pair and then expanding the tree.
+static bool collect_tree_pids(uint32_t root_pid, uint32_t** out_pids, size_t* out_count)
+{
+    *out_pids = NULL;
+    *out_count = 0;
+
+    // First pass: count the numeric (process) directories so the arrays come
+    // out exact.
+    size_t capacity = 0;
+    struct dirent* dir_entry = NULL;
+
+    DIR* proc_dir = opendir("/proc");
+    if (proc_dir == NULL) return false;
+
+    while ((dir_entry = readdir(proc_dir)) != NULL)
+    {
+        char* end = NULL;
+        strtoul(dir_entry->d_name, &end, 10);
+        if (*end != '\0') continue;
+        ++capacity;
+    }
+    closedir(proc_dir);
+
+    uint32_t* all_pids = (uint32_t*)malloc((capacity + 1) * sizeof(uint32_t));
+    uint32_t* all_ppids = (uint32_t*)malloc((capacity + 1) * sizeof(uint32_t));
+    uint32_t* tree = (uint32_t*)malloc((capacity + 1) * sizeof(uint32_t));
+    if ((all_pids == NULL) || (all_ppids == NULL) || (tree == NULL))
+    {
+        free(all_pids);
+        free(all_ppids);
+        free(tree);
+        return false;
+    }
+
+    // Second pass: read the parent pid of every process. Entries that
+    // vanished between the passes are simply skipped; a process that appeared
+    // between the passes cannot fit the counted capacity and is skipped too.
+    size_t pair_count = 0;
+
+    proc_dir = opendir("/proc");
+    if (proc_dir == NULL)
+    {
+        free(all_pids);
+        free(all_ppids);
+        free(tree);
+        return false;
+    }
+
+    while ((dir_entry = readdir(proc_dir)) != NULL)
+    {
+        char* end = NULL;
+        unsigned long pid_value = strtoul(dir_entry->d_name, &end, 10);
+        if (*end != '\0') continue;
+        if (pair_count >= capacity) continue;
+
+        char state = '\0';
+        uint32_t ppid = 0;
+        uint64_t starttime = 0;
+        if (proc_stat_read((uint32_t)pid_value, &state, &ppid, &starttime) == false) continue;
+
+        all_pids[pair_count] = (uint32_t)pid_value;
+        all_ppids[pair_count] = ppid;
+        ++pair_count;
+    }
+    closedir(proc_dir);
+
+    size_t tree_count = 0;
+    tree_append(root_pid, all_pids, all_ppids, pair_count, &tree, &tree_count, capacity + 1);
+
+    free(all_pids);
+    free(all_ppids);
+
+    *out_pids = tree;
+    *out_count = tree_count;
+    return true;
+}
+
+// Signals one tree member. A process that is already gone is not a failure;
+// a process that refuses the signal is.
+static bool platform_signal_process(uint32_t pid, int signal_number)
+{
+    if (kill((pid_t)pid, signal_number) == 0) return true;
+    if (errno == ESRCH) return true; // Gone.
+    return false;                    // EPERM and friends.
+}
+
+// Terminates a process together with everything below it: SIGTERM to the
+// whole tree deepest-first, a grace period, then SIGKILL for stragglers.
+// Returns false only when a live process could not be signalled.
+static bool kill_process_tree(uint32_t pid)
+{
+    uint32_t* tree_pids = NULL;
+    size_t tree_count = 0;
+    if (collect_tree_pids(pid, &tree_pids, &tree_count) == false) return false;
+
+    bool result = true;
+
+    // The list holds parents before children, so walking it backwards
+    // signals children before their parents.
+    for (size_t i = tree_count; i > 0; --i)
+    {
+        if (platform_signal_process(tree_pids[i - 1], SIGTERM) == false) result = false;
+    }
+
+    platform_sleep_ms(STOP_GRACE_PERIOD_MS);
+
+    for (size_t i = tree_count; i > 0; --i)
+    {
+        if (platform_signal_process(tree_pids[i - 1], SIGKILL) == false) result = false;
+    }
+
+    free(tree_pids);
+    return result;
+}
+
+#endif
+
 // Refuses to start on top of a recorded stack that is still alive. A stale
 // state file (everything recorded is gone) is deleted. Returns false when the
 // state file is corrupt or a recorded program is still running.
 static bool state_guard(const char* state_path)
 {
-    DWORD attributes = GetFileAttributesA(state_path);
-    if ((attributes == INVALID_FILE_ATTRIBUTES) || ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)) return true;
+    if (platform_file_exists(state_path) == false) return true;
 
     state_entry_list_t entries = { 0 };
     if (state_load(state_path, &entries) == false)
@@ -1279,7 +2084,7 @@ static bool state_guard(const char* state_path)
         return false;
     }
 
-    DeleteFileA(state_path); // Stale record; the new run writes a fresh file.
+    platform_file_delete(state_path); // Stale record; the new run writes a fresh file.
     return true;
 }
 
@@ -1312,7 +2117,7 @@ static void print_short_usage(const char* exe_path)
 static int run_start(const char* config_argument)
 {
     // Locate the config file: command line argument or beside the executable.
-    char config_path[MAX_PATH] = { 0 };
+    char config_path[PLATFORM_MAX_PATH] = { 0 };
     if ((config_argument != NULL) && (*config_argument != '\0'))
     {
         if (strlen(config_argument) >= sizeof(config_path))
@@ -1324,7 +2129,7 @@ static int run_start(const char* config_argument)
     }
     else
     {
-        char exe_directory[MAX_PATH] = { 0 };
+        char exe_directory[PLATFORM_MAX_PATH] = { 0 };
         if (get_exe_directory(exe_directory, sizeof(exe_directory)) == false)
         {
             fprintf(stderr, "Error: cannot locate the executable directory.\n");
@@ -1337,10 +2142,9 @@ static int run_start(const char* config_argument)
         }
     }
 
-    WSADATA wsa_data = { 0 };
-    if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0)
+    if (platform_socket_startup() == false)
     {
-        fprintf(stderr, "Error: WSAStartup failed.\n");
+        fprintf(stderr, "Error: cannot start the socket layer.\n");
         return 1;
     }
 
@@ -1350,7 +2154,7 @@ static int run_start(const char* config_argument)
     if (buffer_read_from_file(&file_buffer, config_path) == false)
     {
         fprintf(stderr, "Error: cannot read config file '%s'.\n", config_path);
-        WSACleanup();
+        platform_socket_cleanup();
         return 1;
     }
 
@@ -1366,7 +2170,7 @@ static int run_start(const char* config_argument)
     {
         fprintf(stderr, "Error: out of memory.\n");
         buffer_destroy(&file_buffer);
-        WSACleanup();
+        platform_socket_cleanup();
         return 1;
     }
 
@@ -1375,7 +2179,7 @@ static int run_start(const char* config_argument)
         fprintf(stderr, "Error: failed to parse config file '%s'.\n", config_path);
         config_destroy(&config);
         buffer_destroy(&file_buffer);
-        WSACleanup();
+        platform_socket_cleanup();
         return 1;
     }
     buffer_destroy(&file_buffer);
@@ -1397,8 +2201,8 @@ static int run_start(const char* config_argument)
 
     if (g_logging_enabled != false)
     {
-        char exe_directory[MAX_PATH] = { 0 };
-        char log_path[MAX_PATH] = { 0 };
+        char exe_directory[PLATFORM_MAX_PATH] = { 0 };
+        char log_path[PLATFORM_MAX_PATH] = { 0 };
         if ((get_exe_directory(exe_directory, sizeof(exe_directory)) != false) &&
             (build_path(exe_directory, LOG_FILE_NAME, log_path, sizeof(log_path)) != false))
         {
@@ -1428,8 +2232,8 @@ static int run_start(const char* config_argument)
     log_line("config ok: %u program(s) to launch", (unsigned)programs.count);
 
     // The config is fully validated; from here on the state file is written.
-    char exe_directory[MAX_PATH] = { 0 };
-    char state_path[MAX_PATH] = { 0 };
+    char exe_directory[PLATFORM_MAX_PATH] = { 0 };
+    char state_path[PLATFORM_MAX_PATH] = { 0 };
     if ((get_exe_directory(exe_directory, sizeof(exe_directory)) == false) ||
         (build_path(exe_directory, STATE_FILE_NAME, state_path, sizeof(state_path)) == false))
     {
@@ -1460,32 +2264,29 @@ static int run_start(const char* config_argument)
         else
             log_line("launching '%s': %s", program->section, program->binary);
 
-        HANDLE process_handle = NULL;
+        process_handle_t process_handle = PROCESS_HANDLE_NULL;
         if (launch_program(program, &process_handle) == false)
         {
             all_launched = false;
             break;
         }
 
-        DWORD process_id = GetProcessId(process_handle);
+        uint32_t process_id = process_get_id(process_handle);
         log_line("'%s' started (pid %lu)", program->section, (unsigned long)process_id);
 
         // Record the launch immediately, so 'stop' can clean up even when a
         // later program fails to launch.
-        FILETIME creation = { 0 };
-        FILETIME exit_time = { 0 };
-        FILETIME kernel_time = { 0 };
-        FILETIME user_time = { 0 };
-        if (GetProcessTimes(process_handle, &creation, &exit_time, &kernel_time, &user_time) == false)
+        uint64_t creation_time = 0;
+        if (process_record_creation(process_handle, &creation_time) == false)
         {
             error_line("'%s' (pid %lu): cannot record its creation time", program->section, (unsigned long)process_id);
-            CloseHandle(process_handle);
+            process_release(process_handle);
             all_launched = false;
             break;
         }
 
         fprintf(state_file, "%s|%lu|%llu\n", program->section, (unsigned long)process_id,
-                (unsigned long long)pack_filetime(&creation));
+                (unsigned long long)creation_time);
         fflush(state_file);
 
         if (program->ready != NULL)
@@ -1497,44 +2298,43 @@ static int run_start(const char* config_argument)
                 log_line("waiting for '%s' ready: %s (timeout %d ms)", program->section, program->ready,
                          (int)program->ready_timeout_ms);
 
-            ULONGLONG elapsed_ms = 0;
-            ready_result_t result = wait_for_ready(program, process_handle, &elapsed_ms);
+            uint64_t elapsed_ms = 0;
+            unsigned long exit_code = 0;
+            ready_result_t result = wait_for_ready(program, process_handle, &elapsed_ms, &exit_code);
 
             if (result == READY_RESULT_READY)
             {
-                log_line("'%s' ready after %llums", program->section, elapsed_ms);
+                log_line("'%s' ready after %llums", program->section, (unsigned long long)elapsed_ms);
             }
             else if (result == READY_RESULT_PROCESS_EXITED)
             {
-                DWORD exit_value = 0;
-                GetExitCodeProcess(process_handle, &exit_value);
-                error_line("'%s' exited before becoming ready (exit code %lu)", program->section, (unsigned long)exit_value);
-                CloseHandle(process_handle);
+                error_line("'%s' exited before becoming ready (exit code %lu)", program->section, exit_code);
+                process_release(process_handle);
                 all_launched = false;
                 break;
             }
             else if (result == READY_RESULT_TIMEOUT)
             {
                 error_line("'%s' did not become ready within %d ms", program->section, (int)program->ready_timeout_ms);
-                CloseHandle(process_handle);
+                process_release(process_handle);
                 all_launched = false;
                 break;
             }
             else
             {
                 error_line("readiness probe failed for '%s'", program->section);
-                CloseHandle(process_handle);
+                process_release(process_handle);
                 all_launched = false;
                 break;
             }
         }
 
-        CloseHandle(process_handle);
+        process_release(process_handle);
 
         if (program->delay_ms > 0)
         {
             log_line("delaying %d ms before the next program", (int)program->delay_ms);
-            Sleep((DWORD)program->delay_ms);
+            platform_sleep_ms(program->delay_ms);
         }
     }
 
@@ -1550,15 +2350,15 @@ done:
     section_list_destroy(&sections);
     config_destroy(&config);
     log_close();
-    WSACleanup();
+    platform_socket_cleanup();
 
     return exit_code;
 }
 
 static int run_stop(void)
 {
-    char exe_directory[MAX_PATH] = { 0 };
-    char state_path[MAX_PATH] = { 0 };
+    char exe_directory[PLATFORM_MAX_PATH] = { 0 };
+    char state_path[PLATFORM_MAX_PATH] = { 0 };
     if ((get_exe_directory(exe_directory, sizeof(exe_directory)) == false) ||
         (build_path(exe_directory, STATE_FILE_NAME, state_path, sizeof(state_path)) == false))
     {
@@ -1566,8 +2366,7 @@ static int run_stop(void)
         return 1;
     }
 
-    DWORD attributes = GetFileAttributesA(state_path);
-    if ((attributes == INVALID_FILE_ATTRIBUTES) || ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0))
+    if (platform_file_exists(state_path) == false)
     {
         report("nothing recorded - no state file at '%s'", state_path);
         return 0;
@@ -1584,7 +2383,7 @@ static int run_stop(void)
     {
         report("no recorded programs in '%s'", state_path);
         state_entry_list_destroy(&entries);
-        DeleteFileA(state_path);
+        platform_file_delete(state_path);
         return 0;
     }
 
@@ -1616,7 +2415,7 @@ static int run_stop(void)
 
     if (all_stopped != false)
     {
-        DeleteFileA(state_path);
+        platform_file_delete(state_path);
         return 0;
     }
 
@@ -1626,8 +2425,8 @@ static int run_stop(void)
 
 static int run_status(void)
 {
-    char exe_directory[MAX_PATH] = { 0 };
-    char state_path[MAX_PATH] = { 0 };
+    char exe_directory[PLATFORM_MAX_PATH] = { 0 };
+    char state_path[PLATFORM_MAX_PATH] = { 0 };
     if ((get_exe_directory(exe_directory, sizeof(exe_directory)) == false) ||
         (build_path(exe_directory, STATE_FILE_NAME, state_path, sizeof(state_path)) == false))
     {
@@ -1635,8 +2434,7 @@ static int run_status(void)
         return 1;
     }
 
-    DWORD attributes = GetFileAttributesA(state_path);
-    if ((attributes == INVALID_FILE_ATTRIBUTES) || ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0))
+    if (platform_file_exists(state_path) == false)
     {
         report("nothing recorded - no state file at '%s'", state_path);
         return 0;
