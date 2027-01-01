@@ -89,6 +89,15 @@
 // before the first system include.
 #define _POSIX_C_SOURCE 200809L
 
+#ifdef __APPLE__
+// The macOS SDK additionally hides the BSD extensions (u_char, u_short,
+// rusage_info_t, SOCK_MAXADDRLEN, ...) when only _POSIX_C_SOURCE is
+// defined; <libproc.h> and the headers it pulls in need them.
+// _DARWIN_C_SOURCE restores full visibility. Like the macro above, it must
+// precede the first system include.
+#define _DARWIN_C_SOURCE 1
+#endif
+
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
