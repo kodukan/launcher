@@ -3,7 +3,7 @@
 // Launcher - 1.1.0
 // Copyright (C) 2026
 //
-// Launches a sequence of programs defined in an INI file.
+// Starts or ends a sequence of programs defined in an INI file.
 //
 // -----------------------------------------------------------------------------
 //
@@ -1285,7 +1285,7 @@ static bool state_guard(const char* state_path)
 
 static void print_usage(const char* exe_path)
 {
-    printf("launcher %s - launches a sequence of programs defined in an INI file.\n\n", LAUNCHER_VERSION);
+    printf("launcher %s - starts or ends a sequence of programs defined in an INI file.\n\n", LAUNCHER_VERSION);
     printf("Usage:\n");
     printf("    %s <command> [options]\n\n", exe_path);
     printf("Commands:\n");

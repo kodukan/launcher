@@ -1,6 +1,6 @@
 # Launcher
 
-A small Windows tool that launches a sequence of programs described in an INI
+A small CLI tool that starts or ends a sequence of programs described in an INI
 file. Each program can declare a readiness condition (HTTP health endpoint or
 TCP port); the launcher polls until the condition holds, sleeps an extra
 delay, and only then launches the next program. Any failure (launch error,
