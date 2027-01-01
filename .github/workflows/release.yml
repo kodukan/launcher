@@ -31,7 +31,14 @@ jobs:
         shell: pwsh
         run: |
           clang --version
-          clang launcher.c -o '${{ matrix.output }}' '@compile_flags.txt'
+          if ($IsWindows) {
+            # Embed the application icon; llvm-rc ships with the LLVM that
+            # provides clang, so it needs no extra setup.
+            llvm-rc /fo launcher.res launcher.rc
+            clang launcher.c launcher.res -o '${{ matrix.output }}' '@compile_flags.txt'
+          } else {
+            clang launcher.c -o '${{ matrix.output }}' '@compile_flags.txt'
+          }
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -60,45 +67,42 @@ jobs:
       - name: Release notes
         run: |
           cat > release-notes.md <<'EOF'
-          Launcher 1.3.0 — macOS support.
+          Launcher 1.4.0 — application icons.
 
-          The launcher now builds and runs on macOS alongside Windows and Linux. The
-          POSIX platform layer from 1.2.0 carries over; the macOS-specific parts are
-          process discovery (macOS has no /proc) and locating the executable.
+          The Windows executable now carries an icon: the green play symbol is
+          embedded as the icon-group resource the shell reads for a file's
+          icon. The red stop symbol stays a plain `.ico` file for shortcuts
+          that should show it.
 
-          **macOS platform layer**
+          **Icons**
 
-          - Process identity and tree discovery use libproc: `proc_listpids` lists
-            every pid, and `proc_pidinfo` (PROC_PIDTBSDINFO) provides each process's
-            parent and start time. The state file records the start time (seconds
-            and microseconds packed into 64 bits), and `stop` re-verifies it before
-            signalling anything, so the recycled-pid guarantee holds exactly as on
-            the other platforms.
-          - Tree termination is unchanged in spirit: SIGTERM deepest-first, a 2 s
-            grace period, then SIGKILL for stragglers.
-          - The executable's own directory comes from `_NSGetExecutablePath` (there
-            is no /proc/self/exe on macOS).
-          - Everything else — fork + execvp launch, console semantics, POSIX
-            sockets, nanosleep — is shared with Linux.
+          - `icons/` holds every format: the SVG sources, the Windows `.ico`
+            (16–128 px DIBs plus a 256 px PNG), the macOS `.icns`, and the
+            Linux PNG set.
+          - `launcher.rc` embeds `icons/launcher-play.ico` as resource ID 1;
+            the resource compiler wraps the `.ico`'s images in the icon group.
 
           **Build**
 
-          Single translation unit with vendored single-header dependencies (`buffer.h`,
-          `config.h`); build with clang and the project `compile_flags.txt`:
+          Windows compiles the resource and links it in like any other object:
 
           ```
-          clang launcher.c -o launcher "@compile_flags.txt"
+          rc /fo launcher.res launcher.rc
+          clang launcher.c launcher.res -o launcher.exe "@compile_flags.txt"
           ```
 
-          Windows still gets the console subsystem and `ws2_32.lib` via `#pragma
-          comment`; Linux and macOS need no extra flags (libproc is part of the
-          system libraries).
+          Linux and macOS are unchanged: the single translation unit with the
+          vendored single-header dependencies (`buffer.h`, `config.h`) builds
+          with clang and the project `compile_flags.txt`; no extra flags
+          (libproc is part of the system libraries). Windows still gets the
+          console subsystem and `ws2_32.lib` via `#pragma comment`.
 
           **Assets**
 
-          - `launcher-v1.3.0-windows-x64.exe` — prebuilt with clang (`-O2 -std=c99`).
-          - `launcher-v1.3.0-linux-x64` — prebuilt with clang (`-O2 -std=c99`).
-          - `launcher-v1.3.0-macos-arm64` — prebuilt with clang on the Apple
+          - `launcher-v1.4.0-windows-x64.exe` — prebuilt with clang (`-O2 -std=c99`),
+            icon embedded.
+          - `launcher-v1.4.0-linux-x64` — prebuilt with clang (`-O2 -std=c99`).
+          - `launcher-v1.4.0-macos-arm64` — prebuilt with clang on the Apple
             Silicon runner; Intel Macs can build from source.
           EOF
 

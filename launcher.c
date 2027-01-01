@@ -1,6 +1,6 @@
 // -----------------------------------------------------------------------------
 //
-// Launcher - 1.3.0
+// Launcher - 1.4.0
 // Copyright (C) 2026
 //
 // Starts and stops a sequence of programs defined in an INI file.
@@ -141,7 +141,7 @@
 #define CONFIG_IMPLEMENTATION
 #include "config.h"
 
-#define LAUNCHER_VERSION "1.3.0"
+#define LAUNCHER_VERSION "1.4.0"
 
 #define DEFAULT_CONFIG_FILE_NAME "launcher.ini"
 #define STATE_FILE_NAME          "launcher.state"

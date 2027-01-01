@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>Launcher (stop)</title>
+  <rect x="48" y="48" width="416" height="416" rx="96" fill="none" stroke="#808080" stroke-width="8"/>
+  <rect x="148" y="148" width="216" height="216" rx="46" fill="#ec2213" stroke="#808080" stroke-width="8"/>
+</svg>

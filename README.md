@@ -34,8 +34,14 @@ With clang and the project `compile_flags.txt`:
 Windows:
 
 ```
-clang launcher.c -o launcher.exe "@compile_flags.txt"
+rc /fo launcher.res launcher.rc
+clang launcher.c launcher.res -o launcher.exe "@compile_flags.txt"
 ```
+
+`rc.exe` (part of the Windows SDK) compiles `launcher.rc`, which embeds the
+application icon from `icons/launcher-play.ico`; the resulting `launcher.res`
+is handed to the linker like any other object file. Drop the `rc` line and the
+`launcher.res` argument to build without the embedded icon.
 
 Linux and macOS:
 

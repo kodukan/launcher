@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <title>Launcher (play)</title>
+  <rect x="48" y="48" width="416" height="416" rx="96" fill="none" stroke="#808080" stroke-width="8"/>
+  <path d="M 230.00 172.25 A 28.00 28.00 0 0 0 188.00 196.50 L 188.00 315.50 A 28.00 28.00 0 0 0 230.00 339.75 L 333.06 280.25 A 28.00 28.00 0 0 0 333.06 231.75 L 230.00 172.25 Z" fill="#0eaa47" stroke="#808080" stroke-width="8" stroke-linejoin="round"/>
+</svg>
