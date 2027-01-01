@@ -1,11 +1,11 @@
 // -----------------------------------------------------------------------------
 //
-// Launcher - 1.2.0
+// Launcher - 1.3.0
 // Copyright (C) 2026
 //
 // Starts and stops a sequence of programs defined in an INI file.
-// Platforms: Windows and Linux. One source file; the platform layer is
-// selected with #ifdef _WIN32.
+// Platforms: Windows, Linux and macOS. One source file; the platform layer
+// is selected with #ifdef _WIN32 / __APPLE__.
 //
 // -----------------------------------------------------------------------------
 //
@@ -58,6 +58,8 @@
 //     build works with no extra flags.
 //   - Linux: a plain "clang launcher.c -o launcher" build works with no extra
 //     flags either; the platform layer is selected with #ifdef _WIN32.
+//   - macOS: same plain build as Linux; the process layer uses libproc,
+//     which is part of the system libraries, so nothing extra is needed.
 //
 // -----------------------------------------------------------------------------
 
@@ -81,7 +83,7 @@
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(linker, "/SUBSYSTEM:CONSOLE")
 
-#else // POSIX (Linux)
+#else // POSIX (Linux and macOS)
 
 // -std=c99 hides the POSIX declarations unless a feature test macro is set
 // before the first system include.
@@ -103,6 +105,17 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __APPLE__
+#include <libproc.h>       // Process discovery: proc_listpids, proc_pidinfo.
+#include <mach-o/dyld.h>   // _NSGetExecutablePath: the executable's own path.
+#include <sys/syslimits.h> // PATH_MAX is defined here on macOS.
+#endif
+
+// Not every platform's <limits.h> defines PATH_MAX.
+#ifndef PATH_MAX
+#define PATH_MAX 1024
+#endif
+
 #define PLATFORM_MAX_PATH PATH_MAX
 #define PATH_CHAR         '/'
 
@@ -119,7 +132,7 @@
 #define CONFIG_IMPLEMENTATION
 #include "config.h"
 
-#define LAUNCHER_VERSION "1.2.0"
+#define LAUNCHER_VERSION "1.3.0"
 
 #define DEFAULT_CONFIG_FILE_NAME "launcher.ini"
 #define STATE_FILE_NAME          "launcher.state"
@@ -352,6 +365,14 @@ static bool get_exe_directory(char* out_path, size_t out_capacity)
 
     char* slash = strrchr(path, '\\');
     if (slash == NULL) slash = strrchr(path, '/');
+    if (slash == NULL) return false;
+    *slash = '\0';
+#elif defined(__APPLE__)
+    // macOS has no /proc; dyld knows the executable's own path.
+    uint32_t path_size = (uint32_t)sizeof(path);
+    if (_NSGetExecutablePath(path, &path_size) != 0) return false;
+
+    char* slash = strrchr(path, '/');
     if (slash == NULL) return false;
     *slash = '\0';
 #else
@@ -860,6 +881,8 @@ static void process_release(process_handle_t process_handle)
 typedef uint32_t process_handle_t; // The child's pid.
 #define PROCESS_HANDLE_NULL ((uint32_t)0)
 
+#ifndef __APPLE__
+
 // Reads /proc/<pid>/stat and extracts the fields the launcher needs: the
 // state character, the parent pid, and the start time in clock ticks since
 // boot. The comment field is parenthesized and may contain spaces and
@@ -922,10 +945,29 @@ static bool proc_stat_read(uint32_t pid, char* out_state, uint32_t* out_ppid, ui
     return true;
 }
 
+#endif // __APPLE__
+
 static uint32_t process_get_id(process_handle_t process_handle)
 {
     return process_handle; // The handle is the pid.
 }
+
+#ifdef __APPLE__
+
+// The state file's creation stamp: the process start time reported by
+// libproc, with whole and fractional microseconds packed into one 64-bit
+// value. It identifies the process instance, so a recycled pid is detected
+// exactly like the Windows creation time does.
+static bool process_record_creation(process_handle_t process_handle, uint64_t* out_creation)
+{
+    struct proc_bsdinfo info = { 0 };
+    if (proc_pidinfo((int)process_handle, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info)) < 0) return false;
+
+    *out_creation = ((uint64_t)info.pbi_start_tvsec * 1000000ULL) + (uint64_t)info.pbi_start_tvusec;
+    return true;
+}
+
+#else // Linux
 
 // The state file's creation stamp: the /proc start time, in clock ticks
 // since boot. It identifies the process instance, so a recycled pid is
@@ -941,6 +983,8 @@ static bool process_record_creation(process_handle_t process_handle, uint64_t* o
     *out_creation = starttime;
     return true;
 }
+
+#endif // __APPLE__
 
 static void process_release(process_handle_t process_handle)
 {
@@ -1269,7 +1313,7 @@ static bool launch_program(const program_t* program, process_handle_t* out_proce
     return true;
 }
 
-#else // POSIX (Linux)
+#else // POSIX (Linux and macOS)
 
 // Splits an args string into tokens. Tokens are separated by spaces and
 // tabs; double quotes group text into one token and are removed. Windows
@@ -1284,8 +1328,12 @@ static bool tokenize_args(const char* text, char*** out_argv, char** out_copy, s
 
     if ((text == NULL) || (*text == '\0')) return true;
 
-    char* copy = strdup(text);
+    // malloc + memcpy rather than strdup, so the build stays warning-free
+    // on every platform.
+    size_t text_size = strlen(text) + 1;
+    char* copy = (char*)malloc(text_size);
     if (copy == NULL) return false;
+    memcpy(copy, text, text_size);
 
     size_t capacity = 8;
     char** argv = (char**)malloc(capacity * sizeof(char*));
@@ -1900,7 +1948,25 @@ static bool kill_process_tree(uint32_t pid)
     return result;
 }
 
-#else // POSIX
+#else // POSIX (Linux and macOS)
+
+#ifdef __APPLE__
+
+// True when the pid currently belongs to a process created at creation_time.
+// A dead pid, or one the kernel has recycled for a newer process, returns
+// false, so 'stop' never terminates something 'start' did not launch. (No
+// zombie check is needed: the launcher's children are reparented to launchd,
+// which reaps them as soon as they exit.)
+static bool recorded_process_is_alive(uint32_t pid, uint64_t creation_time)
+{
+    struct proc_bsdinfo info = { 0 };
+    if (proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info)) < 0) return false;
+
+    uint64_t starttime = ((uint64_t)info.pbi_start_tvsec * 1000000ULL) + (uint64_t)info.pbi_start_tvusec;
+    return (starttime == creation_time);
+}
+
+#else // Linux
 
 // True when the pid currently belongs to a process created at creation_time.
 // A dead or zombie pid, or one the kernel has recycled for a newer process,
@@ -1916,6 +1982,8 @@ static bool recorded_process_is_alive(uint32_t pid, uint64_t creation_time)
 
     return (starttime == creation_time);
 }
+
+#endif // __APPLE__
 
 // Appends pid to the tree list, then every one of its children, recursively.
 // A parent always lands in the list before its descendants, so walking the
@@ -1936,6 +2004,86 @@ static void tree_append(uint32_t pid, const uint32_t* all_pids, const uint32_t* 
         }
     }
 }
+
+#ifdef __APPLE__
+
+// Collects the whole process tree rooted at root_pid into a flat list
+// (parents before children): libproc lists every pid, each pid's parent
+// comes from its BSD info, and the tree is expanded from there.
+static bool collect_tree_pids(uint32_t root_pid, uint32_t** out_pids, size_t* out_count)
+{
+    *out_pids = NULL;
+    *out_count = 0;
+
+    // Ask libproc for every pid, growing the buffer until the whole list
+    // fits; processes may appear between the calls, so keep a slack.
+    int needed = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    if (needed <= 0) return false;
+
+    size_t capacity = (((size_t)needed) / sizeof(pid_t)) + 32;
+    pid_t* pid_values = NULL;
+    int written = 0;
+
+    for (;;)
+    {
+        pid_values = (pid_t*)malloc(capacity * sizeof(pid_t));
+        if (pid_values == NULL) return false;
+
+        written = proc_listpids(PROC_ALL_PIDS, 0, pid_values, (int)(capacity * sizeof(pid_t)));
+        if (written < 0)
+        {
+            free(pid_values);
+            return false;
+        }
+        if (((size_t)written) <= (capacity * sizeof(pid_t))) break;
+
+        free(pid_values);
+        capacity *= 2;
+    }
+
+    size_t pid_count = (((size_t)written) / sizeof(pid_t));
+
+    uint32_t* all_pids = (uint32_t*)malloc((pid_count + 1) * sizeof(uint32_t));
+    uint32_t* all_ppids = (uint32_t*)malloc((pid_count + 1) * sizeof(uint32_t));
+    uint32_t* tree = (uint32_t*)malloc((pid_count + 1) * sizeof(uint32_t));
+    if ((all_pids == NULL) || (all_ppids == NULL) || (tree == NULL))
+    {
+        free(pid_values);
+        free(all_pids);
+        free(all_ppids);
+        free(tree);
+        return false;
+    }
+
+    // Read the parent pid of every process. Entries that vanished in the
+    // meantime are simply skipped.
+    size_t pair_count = 0;
+    for (size_t i = 0; i < pid_count; ++i)
+    {
+        pid_t pid_value = pid_values[i];
+        if (pid_value <= 0) continue;
+
+        struct proc_bsdinfo info = { 0 };
+        if (proc_pidinfo((int)pid_value, PROC_PIDTBSDINFO, 0, &info, (int)sizeof(info)) < 0) continue;
+
+        all_pids[pair_count] = (uint32_t)pid_value;
+        all_ppids[pair_count] = (uint32_t)info.pbi_ppid;
+        ++pair_count;
+    }
+    free(pid_values);
+
+    size_t tree_count = 0;
+    tree_append(root_pid, all_pids, all_ppids, pair_count, &tree, &tree_count, pid_count + 1);
+
+    free(all_pids);
+    free(all_ppids);
+
+    *out_pids = tree;
+    *out_count = tree_count;
+    return true;
+}
+
+#else // Linux
 
 // Collects the whole process tree rooted at root_pid into a flat list
 // (parents before children), by walking /proc once for every (pid, ppid)
@@ -2015,6 +2163,8 @@ static bool collect_tree_pids(uint32_t root_pid, uint32_t** out_pids, size_t* ou
     *out_count = tree_count;
     return true;
 }
+
+#endif // __APPLE__
 
 // Signals one tree member. A process that is already gone is not a failure;
 // a process that refuses the signal is.

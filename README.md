@@ -15,8 +15,8 @@ still alive.
 Typical use: start a model server (e.g. llama-server), wait until its HTTP
 health endpoint answers, then start the client application that depends on it.
 
-Windows and Linux are supported: one source file, the platform layer selected
-at compile time with `#ifdef _WIN32`.
+Windows, Linux and macOS are supported: one source file, the platform layer
+selected at compile time with `#ifdef _WIN32` / `__APPLE__`.
 
 ## Build
 
@@ -37,7 +37,7 @@ Windows:
 clang launcher.c -o launcher.exe "@compile_flags.txt"
 ```
 
-Linux:
+Linux and macOS:
 
 ```
 clang launcher.c -o launcher "@compile_flags.txt"
@@ -45,7 +45,8 @@ clang launcher.c -o launcher "@compile_flags.txt"
 
 On Windows the console subsystem (`/SUBSYSTEM:CONSOLE`) and `ws2_32.lib` are
 requested via `#pragma comment` in `launcher.c`, so no extra linker flags are
-needed; on Linux the plain compile needs nothing extra either.
+needed; on Linux and macOS the plain compile needs nothing extra either (the
+macOS process layer uses libproc, which is part of the system libraries).
 Running it from a terminal shows the log output (logic writes to stdout and
 to `launcher.log`) and the shell waits for it and sees its exit code;
 double-clicking it in Explorer opens a console window that stays until the
@@ -118,7 +119,7 @@ the order they appear in the file:
 |---------------|---------|----------------------------------------------------------------|
 | binary        | -       | required; executable path or bare name                         |
 | args          | empty   | passed to the program verbatim                                 |
-| console       | from `[General]` | true: own console window (Windows) or inherited terminal (Linux); false: no console at all |
+| console       | from `[General]` | true: own console window (Windows) or inherited terminal (Linux/macOS); false: no console at all |
 | working_dir   | -       | working directory for the program (see behavior notes)         |
 | ready         | none    | readiness condition, polled every 250 ms (see below)           |
 | ready_contains | none   | text the HTTP response body must contain (see behavior notes)  |
@@ -141,23 +142,23 @@ escape sequences, so nested quotes can be written without escaping).
 
 - **Bare names** (no path separator) are resolved like the shell does:
   executable directory, current directory, system directory, PATH. Paths
-  containing a separator are used as given. On Linux a bare name is resolved
-  through `PATH` only, as `execvp` does.
+  containing a separator are used as given. On Linux and macOS a bare name is
+  resolved through `PATH` only, as `execvp` does.
 - **Arguments**: on Windows the args string goes to the child's command line
-  and is parsed by the child's own CRT. On Linux the launcher splits it into
-  argv tokens itself: whitespace separates, double quotes group text into one
-  token and are removed.
+  and is parsed by the child's own CRT. On Linux and macOS the launcher splits
+  it into argv tokens itself: whitespace separates, double quotes group text
+  into one token and are removed.
 - **`.bat`/`.cmd` files** (Windows) are wrapped in `cmd.exe /d /s /c "<binary> <args>"`
   automatically, since `CreateProcessW` cannot run them directly. Paths with
-  spaces and inner quoting are preserved. On Linux no wrapping is needed:
-  shebang scripts run through `execvp` directly.
+  spaces and inner quoting are preserved. On Linux and macOS no wrapping is
+  needed: shebang scripts run through `execvp` directly.
 - **Early exit detection**: while waiting for `ready`, the launcher notices
   if the child process dies and aborts immediately with its exit code, rather
   than waiting out the full `ready_timeout`.
 - **`working_dir`** becomes the child's current directory (`CreateProcessW`
-  on Windows, `chdir` in the child on Linux). Absolute paths are used as
-  given; relative paths resolve against the directory the launcher was
-  started from (same rule as relative `binary` paths). The directory is
+  on Windows, `chdir` in the child on Linux and macOS). Absolute paths are
+  used as given; relative paths resolve against the directory the launcher
+  was started from (same rule as relative `binary` paths). The directory is
   checked before launching, so a bad path produces a clear error instead of a
   generic launch failure.
 - **`ready_contains`** narrows the HTTP check: the response must answer
@@ -175,10 +176,14 @@ escape sequences, so nested quotes can be written without escaping).
   child gets its own separate window (`CREATE_NEW_CONSOLE`) — its output
   never intertwines with the launcher's log lines, and closing that window
   cannot take the launcher down. `console=false` children get no console at
-  all (`CREATE_NO_WINDOW`). On Linux a `console=true` child inherits the
-  terminal; a `console=false` child detaches from it (new session, stdio to
-  `/dev/null`) and outlives the launcher. The setting is per section;
-  `[General] console` is only the default.
+  all (`CREATE_NO_WINDOW`). On Linux and macOS a `console=true` child
+  inherits the terminal; a `console=false` child detaches from it (new
+  session, stdio to `/dev/null`) and outlives the launcher. The setting is
+  per section; `[General] console` is only the default.
+- **Process identity on macOS**: there is no `/proc` there, so the recorded
+  start time and the process tree come from libproc (`proc_pidinfo` /
+  `proc_listpids`). The recycled-pid guarantee works the same way: `stop`
+  re-verifies the start time before signalling anything.
 - **Lifecycle**: `start` is one-shot — it launches the sequence and exits;
   the programs keep running. `stop` is the way to bring them down: it walks
   each recorded process tree deepest-child-first, so helper processes
@@ -190,7 +195,11 @@ escape sequences, so nested quotes can be written without escaping).
 
 ## Known limitations
 
-- Windows and Linux only; macOS support is planned.
+- macOS prebuilt binaries are Apple Silicon (arm64); Intel Macs can build
+  from source with the command above.
+- A macOS binary downloaded from the release page carries the quarantine
+  attribute, so Gatekeeper blocks the first run until it is approved
+  (right-click → Open in Finder, or `xattr -d com.apple.quarantine <file>`).
 - Readiness is HTTP/TCP only - no window-title checks for GUI apps.
 - No IPv6 host literals in `ready` values.
 - No `--dry-run` mode.
