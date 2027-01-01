@@ -1,6 +1,6 @@
 // -----------------------------------------------------------------------------
 //
-// Launcher - 1.0.0
+// Launcher - 1.1.0
 // Copyright (C) 2026
 //
 // Launches a sequence of programs defined in an INI file.
@@ -35,20 +35,25 @@
 // ready (HTTP health endpoint or TCP port), then sleeps an extra delay.
 //
 // Usage:
-//     launcher.exe [config_file]
+//     launcher.exe start [--config file]   Launch the sequence, record state.
+//     launcher.exe stop                    Terminate in reverse order.
+//     launcher.exe status                  Report recorded programs.
+//
+// 'start' records every launched program (section, pid, creation time) in
+// launcher.state beside the executable. 'stop' and 'status' read that file
+// instead of the config, so they keep working even if the config changed.
+// A recorded pid is only terminated after its creation time is verified to
+// match, so a recycled pid is never touched.
 //
 // Config file defaults to launcher.ini beside the executable. The file is
 // read as UTF-8 (a leading byte order mark is skipped). Binary paths and
-// arguments inside the file support full Unicode; the config and log file
-// paths themselves go through the ANSI file APIs.
+// arguments inside the file support full Unicode; the config, state and log
+// file paths themselves go through the ANSI file APIs.
 //
 // Build notes:
-//   - The windowless subsystem and the winsock library are requested via
+//   - The console subsystem and the winsock library are requested via
 //     #pragma comment below, so a plain "clang launcher.c -o launcher.exe"
 //     build works with no extra flags.
-//   - /ENTRY:mainCRTStartup keeps the conventional main() entry point,
-//     which the MSVC CRT would not pick for the WINDOWS subsystem by
-//     default (it would look for WinMain instead).
 //
 // -----------------------------------------------------------------------------
 
@@ -60,6 +65,7 @@
 #include <winsock2.h> // Must precede windows.h for the winsock declarations.
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <tlhelp32.h> // Process snapshots for the tree termination in 'stop'.
 
 #include <stdarg.h>
 #include <stdbool.h>
@@ -74,10 +80,12 @@
 #include "config.h"
 
 #pragma comment(lib, "ws2_32.lib")
-#pragma comment(linker, "/SUBSYSTEM:WINDOWS")
-#pragma comment(linker, "/ENTRY:mainCRTStartup")
+#pragma comment(linker, "/SUBSYSTEM:CONSOLE")
+
+#define LAUNCHER_VERSION "1.1.0"
 
 #define DEFAULT_CONFIG_FILE_NAME "launcher.ini"
+#define STATE_FILE_NAME          "launcher.state"
 #define LOG_FILE_NAME            "launcher.log"
 
 #define READY_POLL_INTERVAL_MS   250
@@ -90,6 +98,8 @@
 #define MAX_HTTP_RESPONSE_SIZE   65536 // Read limit for the ready_contains body search.
 #define INITIAL_PROGRAM_CAPACITY 8
 #define INITIAL_SECTION_CAPACITY 8
+#define MAX_STATE_SECTION_SIZE   256
+#define INITIAL_STATE_CAPACITY   8
 
 typedef struct ready_spec_t {
     bool is_http;
@@ -102,6 +112,7 @@ typedef struct program_t {
     const char* section;
     const char* binary;
     const char* args;
+    bool console;               // Child gets its own console window, or none.
     const char* working_dir;    // Child working directory, NULL when absent.
     const char* ready;          // Raw ready value from the config, NULL when absent.
     const char* ready_contains; // Text the HTTP response body must contain, NULL when absent.
@@ -121,6 +132,18 @@ typedef struct section_list_t {
     size_t count;
     size_t capacity;
 } section_list_t;
+
+typedef struct state_entry_t {
+    char section[MAX_STATE_SECTION_SIZE + 1];
+    uint32_t pid;
+    uint64_t creation_time; // FILETIME packed into 64 bits.
+} state_entry_t;
+
+typedef struct state_entry_list_t {
+    state_entry_t* items;
+    size_t count;
+    size_t capacity;
+} state_entry_list_t;
 
 typedef enum ready_result_t {
     READY_RESULT_READY = 0,
@@ -226,6 +249,35 @@ static void log_line(const char* fmt, ...)
         fputc('\n', g_log_file);
         fflush(g_log_file);
     }
+}
+
+// Fatal problems: always visible on stderr, and additionally journaled as a
+// timestamped ERROR line when logging is enabled.
+static void error_line(const char* fmt, ...)
+{
+    char message[MAX_LOG_MESSAGE_SIZE] = { 0 };
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(message, sizeof(message), fmt, args);
+    va_end(args);
+
+    fprintf(stderr, "Error: %s\n", message);
+    if (g_logging_enabled != false) log_line("ERROR: %s", message);
+}
+
+// Command output for 'stop' and 'status': always visible on stdout,
+// independent of the logging setting (those commands do not read the config).
+static void report(const char* fmt, ...)
+{
+    char message[MAX_LOG_MESSAGE_SIZE] = { 0 };
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(message, sizeof(message), fmt, args);
+    va_end(args);
+
+    fputs(message, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
 }
 
 static bool get_exe_directory(char* out_path, size_t out_capacity)
@@ -629,7 +681,7 @@ static wchar_t* quote_if_needed(const wchar_t* text)
 // directly, so they are wrapped as cmd.exe /d /s /c "<binary> <args>". The /s
 // switch makes cmd strip exactly the outer quote pair, preserving the inner
 // quoting of the binary path and arguments.
-static bool launch_program(const program_t* program, bool console, HANDLE* out_process_handle)
+static bool launch_program(const program_t* program, HANDLE* out_process_handle)
 {
     *out_process_handle = NULL;
 
@@ -640,14 +692,14 @@ static bool launch_program(const program_t* program, bool console, HANDLE* out_p
     wchar_t* binary_wide = utf8_to_wide(program->binary);
     if (binary_wide == NULL)
     {
-        log_line("ERROR: cannot convert binary path to Unicode: '%s'", program->binary);
+        error_line("cannot convert binary path to Unicode: '%s'", program->binary);
         return false;
     }
 
     wchar_t* quoted_binary = quote_if_needed(binary_wide);
     if (quoted_binary == NULL)
     {
-        log_line("ERROR: out of memory while launching '%s'", program->section);
+        error_line("out of memory while launching '%s'", program->section);
         free(binary_wide);
         return false;
     }
@@ -658,7 +710,7 @@ static bool launch_program(const program_t* program, bool console, HANDLE* out_p
         args_wide = utf8_to_wide(program->args);
         if (args_wide == NULL)
         {
-            log_line("ERROR: cannot convert arguments to Unicode for '%s'", program->section);
+            error_line("cannot convert arguments to Unicode for '%s'", program->section);
             free(quoted_binary);
             free(binary_wide);
             return false;
@@ -671,7 +723,7 @@ static bool launch_program(const program_t* program, bool console, HANDLE* out_p
         working_dir_wide = utf8_to_wide(program->working_dir);
         if (working_dir_wide == NULL)
         {
-            log_line("ERROR: cannot convert working_dir to Unicode for '%s'", program->section);
+            error_line("cannot convert working_dir to Unicode for '%s'", program->section);
             free(args_wide);
             free(quoted_binary);
             free(binary_wide);
@@ -683,8 +735,8 @@ static bool launch_program(const program_t* program, bool console, HANDLE* out_p
         DWORD attributes = GetFileAttributesW(working_dir_wide);
         if ((attributes == INVALID_FILE_ATTRIBUTES) || ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0))
         {
-            log_line("ERROR: section '%s': working_dir does not exist or is not a directory: '%s'", program->section,
-                     program->working_dir);
+            error_line("section '%s': working_dir does not exist or is not a directory: '%s'", program->section,
+                       program->working_dir);
             free(working_dir_wide);
             free(args_wide);
             free(quoted_binary);
@@ -724,7 +776,7 @@ static bool launch_program(const program_t* program, bool console, HANDLE* out_p
         command_line = (wchar_t*)malloc(total * sizeof(wchar_t));
         if (command_line == NULL)
         {
-            log_line("ERROR: out of memory while launching '%s'", program->section);
+            error_line("out of memory while launching '%s'", program->section);
             free(args_wide);
             free(quoted_binary);
             free(binary_wide);
@@ -755,7 +807,7 @@ static bool launch_program(const program_t* program, bool console, HANDLE* out_p
         command_line = (wchar_t*)malloc(total * sizeof(wchar_t));
         if (command_line == NULL)
         {
-            log_line("ERROR: out of memory while launching '%s'", program->section);
+            error_line("out of memory while launching '%s'", program->section);
             free(args_wide);
             free(quoted_binary);
             free(binary_wide);
@@ -778,7 +830,12 @@ static bool launch_program(const program_t* program, bool console, HANDLE* out_p
     startup_info.cb = sizeof(startup_info);
     PROCESS_INFORMATION process_info = { 0 };
 
-    DWORD flags = (console != false) ? 0 : CREATE_NO_WINDOW;
+    // The launcher itself owns a console now (CONSOLE subsystem), so creation
+    // flags of 0 would make children share it and their output would
+    // intertwine with the launcher's log lines. console=true children get
+    // their own console window instead; console=false children get no
+    // console at all.
+    DWORD flags = (program->console != false) ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW;
     bool launched =
         CreateProcessW(app_name, command_line, NULL, NULL, FALSE, flags, NULL, working_dir_wide, &startup_info, &process_info);
 
@@ -790,8 +847,7 @@ static bool launch_program(const program_t* program, bool console, HANDLE* out_p
 
     if (launched == false)
     {
-        log_line("ERROR: failed to launch '%s' (%s), error %lu", program->section, program->binary,
-                 (unsigned long)GetLastError());
+        error_line("failed to launch '%s' (%s), error %lu", program->section, program->binary, (unsigned long)GetLastError());
         return false;
     }
 
@@ -837,8 +893,8 @@ static bool key_is_known(const char* section, const char* key)
     }
 
     return (text_equal_ignore_case(key, "binary") != false) || (text_equal_ignore_case(key, "args") != false) ||
-           (text_equal_ignore_case(key, "working_dir") != false) || (text_equal_ignore_case(key, "ready") != false) ||
-           (text_equal_ignore_case(key, "ready_contains") != false) ||
+           (text_equal_ignore_case(key, "console") != false) || (text_equal_ignore_case(key, "working_dir") != false) ||
+           (text_equal_ignore_case(key, "ready") != false) || (text_equal_ignore_case(key, "ready_contains") != false) ||
            (text_equal_ignore_case(key, "ready_timeout") != false) || (text_equal_ignore_case(key, "delay") != false);
 }
 
@@ -896,7 +952,8 @@ static bool read_int32_option(const config_t* config, const char* section, const
     return true;
 }
 
-static bool collect_programs(const config_t* config, const section_list_t* sections, program_list_t* out_programs)
+static bool collect_programs(const config_t* config, const section_list_t* sections, bool default_console,
+                             program_list_t* out_programs)
 {
     memset(out_programs, 0, sizeof(*out_programs));
 
@@ -916,6 +973,22 @@ static bool collect_programs(const config_t* config, const section_list_t* secti
         program.binary = binary;
         program.args = config_get_string_or(config, section, "args", "");
         program.working_dir = config_get_string(config, section, "working_dir");
+
+        // [General] console is the default; a section may override it.
+        program.console = default_console;
+        if (config_get_string(config, section, "console") != NULL)
+        {
+            bool section_console = false;
+            if (config_get_bool(config, section, "console", &section_console) == false)
+            {
+                log_line("Warning: section '%s': invalid 'console' value, using '%s'", section,
+                         (default_console != false) ? "true" : "false");
+            }
+            else
+            {
+                program.console = section_console;
+            }
+        }
 
         const char* ready = config_get_string(config, section, "ready");
         if ((ready != NULL) && (*ready != '\0'))
@@ -977,41 +1050,277 @@ static void program_list_destroy(program_list_t* list)
     list->capacity = 0;
 }
 
-static void print_usage(const char* exe_path)
+// -----------------------------------------------------------------------------
+// State file: launcher.state beside the executable, written by 'start' and
+// consumed by 'stop' and 'status'. One line per launched program, in launch
+// order:  section|pid|creation-time
+// -----------------------------------------------------------------------------
+
+static uint64_t pack_filetime(const FILETIME* file_time)
 {
-    printf("launcher - launches a sequence of programs defined in an INI file.\n\n");
-    printf("Usage:\n");
-    printf("    %s [config_file]\n\n", exe_path);
-    printf("Arguments:\n");
-    printf("    config_file    Path to the INI config file.\n");
-    printf("                   Default: launcher.ini beside the executable.\n");
+    return ((uint64_t)file_time->dwHighDateTime << 32) | (uint64_t)file_time->dwLowDateTime;
 }
 
-int main(int argc, char** argv)
+static bool state_entry_list_add(state_entry_list_t* list, const char* section, uint32_t pid, uint64_t creation_time)
 {
-    if ((argc > 1) && ((strcmp(argv[1], "--help") == 0) || (strcmp(argv[1], "-h") == 0)))
+    if (list->count == list->capacity)
     {
-        print_usage(argv[0]);
-        return 0;
+        size_t new_capacity = (list->capacity == 0) ? INITIAL_STATE_CAPACITY : (list->capacity * 2);
+        state_entry_t* items = (state_entry_t*)realloc(list->items, new_capacity * sizeof(state_entry_t));
+        if (items == NULL) return false;
+        list->items = items;
+        list->capacity = new_capacity;
     }
 
-    if (argc > 2)
+    state_entry_t* entry = &list->items[list->count];
+    strcpy(entry->section, section);
+    entry->pid = pid;
+    entry->creation_time = creation_time;
+    list->count += 1;
+    return true;
+}
+
+static void state_entry_list_destroy(state_entry_list_t* list)
+{
+    free(list->items);
+    list->items = NULL;
+    list->count = 0;
+    list->capacity = 0;
+}
+
+// Parses one state file line. The line buffer is mutated (the two '|'
+// separators become NUL terminators). Fields are located from the right, so
+// section names containing '|' survive: the last two fields are always pid
+// and creation time.
+static bool state_parse_line(char* line, state_entry_list_t* out_list)
+{
+    char* last_bar = strrchr(line, '|');
+    if (last_bar == NULL) return false;
+
+    char* second_bar = NULL;
+    for (char* p = line; p < last_bar; ++p)
     {
-        fprintf(stderr, "Error: expected at most one argument (the config file).\n");
-        fprintf(stderr, "Run 'launcher.exe --help' for usage.\n");
-        return 1;
+        if (*p == '|') second_bar = p;
+    }
+    if (second_bar == NULL) return false;
+
+    *second_bar = '\0';
+    *last_bar = '\0';
+
+    size_t section_length = strlen(line);
+    if ((section_length == 0) || (section_length > MAX_STATE_SECTION_SIZE)) return false;
+
+    char* end = NULL;
+    unsigned long pid_value = strtoul(second_bar + 1, &end, 10);
+    if ((end == second_bar + 1) || (*end != '\0') || (pid_value == 0)) return false;
+
+    unsigned long long creation_value = strtoull(last_bar + 1, &end, 10);
+    if ((end == last_bar + 1) || (*end != '\0') || (creation_value == 0)) return false;
+
+    return state_entry_list_add(out_list, line, (uint32_t)pid_value, creation_value);
+}
+
+static bool state_load(const char* state_path, state_entry_list_t* out_entries)
+{
+    memset(out_entries, 0, sizeof(*out_entries));
+
+    FILE* file = fopen(state_path, "r");
+    if (file == NULL) return false;
+
+    bool result = true;
+    char line[512] = { 0 };
+    while (fgets(line, sizeof(line), file) != NULL)
+    {
+        size_t line_length = strlen(line);
+        while ((line_length > 0) && ((line[line_length - 1] == '\n') || (line[line_length - 1] == '\r')))
+            line[--line_length] = '\0';
+
+        if ((line_length == 0) || (line[0] == ';')) continue;
+
+        if (state_parse_line(line, out_entries) == false)
+        {
+            result = false;
+            break;
+        }
     }
 
+    fclose(file);
+    if (result == false) state_entry_list_destroy(out_entries);
+    return result;
+}
+
+// True when the pid currently belongs to a process created at creation_time.
+// A dead pid, or one Windows has recycled for a newer process, returns false,
+// so 'stop' never terminates something 'start' did not launch.
+static bool recorded_process_is_alive(uint32_t pid, uint64_t creation_time)
+{
+    HANDLE handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, (DWORD)pid);
+    if (handle == NULL) return false;
+
+    bool alive = false;
+    FILETIME creation = { 0 };
+    FILETIME exit_time = { 0 };
+    FILETIME kernel_time = { 0 };
+    FILETIME user_time = { 0 };
+    if (GetProcessTimes(handle, &creation, &exit_time, &kernel_time, &user_time) != false)
+        alive = (pack_filetime(&creation) == creation_time);
+
+    CloseHandle(handle);
+    return alive;
+}
+
+// Collects the direct children of a process from a system snapshot.
+static bool collect_child_pids(uint32_t parent_pid, uint32_t** out_pids, size_t* out_count)
+{
+    *out_pids = NULL;
+    *out_count = 0;
+
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) return false;
+
+    size_t capacity = 0;
+    PROCESSENTRY32 entry = { 0 };
+    entry.dwSize = sizeof(entry);
+
+    if (Process32First(snapshot, &entry) != false)
+    {
+        do
+        {
+            if ((entry.th32ParentProcessID == (DWORD)parent_pid) && (entry.th32ProcessID != (DWORD)parent_pid))
+            {
+                if (*out_count == capacity)
+                {
+                    size_t new_capacity = (capacity == 0) ? 16 : (capacity * 2);
+                    uint32_t* resized = (uint32_t*)realloc(*out_pids, new_capacity * sizeof(uint32_t));
+                    if (resized == NULL)
+                    {
+                        CloseHandle(snapshot);
+                        free(*out_pids);
+                        *out_pids = NULL;
+                        return false;
+                    }
+                    *out_pids = resized;
+                    capacity = new_capacity;
+                }
+                (*out_pids)[*out_count] = entry.th32ProcessID;
+                *out_count += 1;
+            }
+        }
+        while (Process32Next(snapshot, &entry) != false);
+    }
+
+    CloseHandle(snapshot);
+    return true;
+}
+
+// Terminates a process together with everything below it, deepest children
+// first, so no helper process is left orphaned. Returns false only when a
+// live process could not be terminated (e.g. access denied); a process that
+// exited on its own along the way does not count as a failure.
+static bool kill_process_tree(uint32_t pid)
+{
+    uint32_t* child_pids = NULL;
+    size_t child_count = 0;
+    if (collect_child_pids(pid, &child_pids, &child_count) == false) return false;
+
+    bool result = true;
+    for (size_t i = 0; i < child_count; ++i)
+    {
+        if (kill_process_tree(child_pids[i]) == false) result = false;
+    }
+    free(child_pids);
+
+    HANDLE handle = OpenProcess(PROCESS_TERMINATE, FALSE, (DWORD)pid);
+    if (handle == NULL)
+    {
+        // The process may have exited between the snapshot and this call.
+        if (GetLastError() != ERROR_PROCESS_ABORTED) result = false;
+    }
+    else if (TerminateProcess(handle, 1) == false)
+    {
+        result = false;
+    }
+
+    if (handle != NULL) CloseHandle(handle);
+    return result;
+}
+
+// Refuses to start on top of a recorded stack that is still alive. A stale
+// state file (everything recorded is gone) is deleted. Returns false when the
+// state file is corrupt or a recorded program is still running.
+static bool state_guard(const char* state_path)
+{
+    DWORD attributes = GetFileAttributesA(state_path);
+    if ((attributes == INVALID_FILE_ATTRIBUTES) || ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0)) return true;
+
+    state_entry_list_t entries = { 0 };
+    if (state_load(state_path, &entries) == false)
+    {
+        error_line("cannot parse state file '%s' - refusing to start; fix or delete it", state_path);
+        return false;
+    }
+
+    bool any_alive = false;
+    for (size_t i = 0; i < entries.count; ++i)
+    {
+        if (recorded_process_is_alive(entries.items[i].pid, entries.items[i].creation_time) != false)
+        {
+            any_alive = true;
+            log_line("'%s' (pid %lu) from a previous run is still alive", entries.items[i].section,
+                     (unsigned long)entries.items[i].pid);
+        }
+    }
+
+    state_entry_list_destroy(&entries);
+
+    if (any_alive != false)
+    {
+        error_line("a previous stack is still running - run 'launcher stop' first");
+        return false;
+    }
+
+    DeleteFileA(state_path); // Stale record; the new run writes a fresh file.
+    return true;
+}
+
+static void print_usage(const char* exe_path)
+{
+    printf("launcher %s - launches a sequence of programs defined in an INI file.\n\n", LAUNCHER_VERSION);
+    printf("Usage:\n");
+    printf("    %s <command> [options]\n\n", exe_path);
+    printf("Commands:\n");
+    printf("    start            Launch the programs from the config, in order.\n");
+    printf("    stop             Terminate the programs started by 'start', in reverse\n");
+    printf("                     order, together with their child processes.\n");
+    printf("    status           Report the recorded programs and whether they are alive.\n\n");
+    printf("Options:\n");
+    printf("    --config <file>  Config file for 'start' (default: %s beside the\n", DEFAULT_CONFIG_FILE_NAME);
+    printf("                     executable). Accepted but ignored by 'stop'/'status'.\n");
+    printf("    -h, --help       Show this help and exit.\n");
+    printf("    -v, --version    Show version and exit.\n\n");
+    printf("'start' records every launched program (pid + creation time) in\n");
+    printf("%s beside the executable. 'stop' and 'status' read that file; a\n", STATE_FILE_NAME);
+    printf("recorded pid is only terminated after its creation time is verified.\n");
+}
+
+static void print_short_usage(const char* exe_path)
+{
+    fprintf(stderr, "Usage: %s <command> (start | stop | status)\n", exe_path);
+    fprintf(stderr, "Run '%s --help' for more information.\n", exe_path);
+}
+
+static int run_start(const char* config_argument)
+{
     // Locate the config file: command line argument or beside the executable.
     char config_path[MAX_PATH] = { 0 };
-    if (argc > 1)
+    if ((config_argument != NULL) && (*config_argument != '\0'))
     {
-        if (strlen(argv[1]) >= sizeof(config_path))
+        if (strlen(config_argument) >= sizeof(config_path))
         {
             fprintf(stderr, "Error: config file path is too long.\n");
             return 1;
         }
-        strcpy(config_path, argv[1]);
+        strcpy(config_path, config_argument);
     }
     else
     {
@@ -1103,6 +1412,7 @@ int main(int argc, char** argv)
     if (logging_invalid != false) log_line("Warning: invalid 'logging' value in [General], using default 'true'");
 
     int exit_code = 1;
+    FILE* state_file = NULL;
 
     section_list_t sections = { 0 };
     program_list_t programs = { 0 };
@@ -1110,12 +1420,35 @@ int main(int argc, char** argv)
     if (collect_sections(&config, &sections) == false) goto done;
     if (sections.count == 0)
     {
-        log_line("ERROR: no program sections found in '%s'", config_path);
+        error_line("no program sections found in '%s'", config_path);
         goto done;
     }
-    if (collect_programs(&config, &sections, &programs) == false) goto done;
+    if (collect_programs(&config, &sections, console, &programs) == false) goto done;
 
     log_line("config ok: %u program(s) to launch", (unsigned)programs.count);
+
+    // The config is fully validated; from here on the state file is written.
+    char exe_directory[MAX_PATH] = { 0 };
+    char state_path[MAX_PATH] = { 0 };
+    if ((get_exe_directory(exe_directory, sizeof(exe_directory)) == false) ||
+        (build_path(exe_directory, STATE_FILE_NAME, state_path, sizeof(state_path)) == false))
+    {
+        error_line("cannot locate the state file path");
+        goto done;
+    }
+
+    if (state_guard(state_path) == false) goto done;
+
+    state_file = fopen(state_path, "w");
+    if (state_file == NULL)
+    {
+        error_line("cannot write state file '%s'", state_path);
+        goto done;
+    }
+
+    fputs("; launcher.state - records programs started by 'launcher start'.\n", state_file);
+    fputs("; Written and consumed by the launcher; do not edit.\n", state_file);
+    fputs("; One line per program, in launch order:  section|pid|creation-time\n", state_file);
 
     bool all_launched = true;
     for (size_t i = 0; (i < programs.count) && (all_launched != false); ++i)
@@ -1128,13 +1461,32 @@ int main(int argc, char** argv)
             log_line("launching '%s': %s", program->section, program->binary);
 
         HANDLE process_handle = NULL;
-        if (launch_program(program, console, &process_handle) == false)
+        if (launch_program(program, &process_handle) == false)
         {
             all_launched = false;
             break;
         }
 
-        log_line("'%s' started (pid %lu)", program->section, (unsigned long)GetProcessId(process_handle));
+        DWORD process_id = GetProcessId(process_handle);
+        log_line("'%s' started (pid %lu)", program->section, (unsigned long)process_id);
+
+        // Record the launch immediately, so 'stop' can clean up even when a
+        // later program fails to launch.
+        FILETIME creation = { 0 };
+        FILETIME exit_time = { 0 };
+        FILETIME kernel_time = { 0 };
+        FILETIME user_time = { 0 };
+        if (GetProcessTimes(process_handle, &creation, &exit_time, &kernel_time, &user_time) == false)
+        {
+            error_line("'%s' (pid %lu): cannot record its creation time", program->section, (unsigned long)process_id);
+            CloseHandle(process_handle);
+            all_launched = false;
+            break;
+        }
+
+        fprintf(state_file, "%s|%lu|%llu\n", program->section, (unsigned long)process_id,
+                (unsigned long long)pack_filetime(&creation));
+        fflush(state_file);
 
         if (program->ready != NULL)
         {
@@ -1156,22 +1508,21 @@ int main(int argc, char** argv)
             {
                 DWORD exit_value = 0;
                 GetExitCodeProcess(process_handle, &exit_value);
-                log_line("ERROR: '%s' exited before becoming ready (exit code %lu)", program->section,
-                         (unsigned long)exit_value);
+                error_line("'%s' exited before becoming ready (exit code %lu)", program->section, (unsigned long)exit_value);
                 CloseHandle(process_handle);
                 all_launched = false;
                 break;
             }
             else if (result == READY_RESULT_TIMEOUT)
             {
-                log_line("ERROR: '%s' did not become ready within %d ms", program->section, (int)program->ready_timeout_ms);
+                error_line("'%s' did not become ready within %d ms", program->section, (int)program->ready_timeout_ms);
                 CloseHandle(process_handle);
                 all_launched = false;
                 break;
             }
             else
             {
-                log_line("ERROR: readiness probe failed for '%s'", program->section);
+                error_line("readiness probe failed for '%s'", program->section);
                 CloseHandle(process_handle);
                 all_launched = false;
                 break;
@@ -1194,6 +1545,7 @@ int main(int argc, char** argv)
     }
 
 done:
+    if (state_file != NULL) fclose(state_file);
     program_list_destroy(&programs);
     section_list_destroy(&sections);
     config_destroy(&config);
@@ -1201,4 +1553,198 @@ done:
     WSACleanup();
 
     return exit_code;
+}
+
+static int run_stop(void)
+{
+    char exe_directory[MAX_PATH] = { 0 };
+    char state_path[MAX_PATH] = { 0 };
+    if ((get_exe_directory(exe_directory, sizeof(exe_directory)) == false) ||
+        (build_path(exe_directory, STATE_FILE_NAME, state_path, sizeof(state_path)) == false))
+    {
+        fprintf(stderr, "Error: cannot locate the state file path.\n");
+        return 1;
+    }
+
+    DWORD attributes = GetFileAttributesA(state_path);
+    if ((attributes == INVALID_FILE_ATTRIBUTES) || ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0))
+    {
+        report("nothing recorded - no state file at '%s'", state_path);
+        return 0;
+    }
+
+    state_entry_list_t entries = { 0 };
+    if (state_load(state_path, &entries) == false)
+    {
+        fprintf(stderr, "Error: cannot parse state file '%s'.\n", state_path);
+        return 1;
+    }
+
+    if (entries.count == 0)
+    {
+        report("no recorded programs in '%s'", state_path);
+        state_entry_list_destroy(&entries);
+        DeleteFileA(state_path);
+        return 0;
+    }
+
+    report("stopping %u program(s), in reverse order:", (unsigned)entries.count);
+
+    bool all_stopped = true;
+    for (size_t i = entries.count; i > 0; --i)
+    {
+        const state_entry_t* entry = &entries.items[i - 1];
+
+        if (recorded_process_is_alive(entry->pid, entry->creation_time) == false)
+        {
+            report("'%s' (pid %lu): already terminated", entry->section, (unsigned long)entry->pid);
+            continue;
+        }
+
+        if (kill_process_tree(entry->pid) == false)
+        {
+            report("'%s' (pid %lu): FAILED to terminate", entry->section, (unsigned long)entry->pid);
+            all_stopped = false;
+        }
+        else
+        {
+            report("'%s' (pid %lu): terminated", entry->section, (unsigned long)entry->pid);
+        }
+    }
+
+    state_entry_list_destroy(&entries);
+
+    if (all_stopped != false)
+    {
+        DeleteFileA(state_path);
+        return 0;
+    }
+
+    fprintf(stderr, "Error: some programs could not be terminated; '%s' was kept for a retry.\n", state_path);
+    return 1;
+}
+
+static int run_status(void)
+{
+    char exe_directory[MAX_PATH] = { 0 };
+    char state_path[MAX_PATH] = { 0 };
+    if ((get_exe_directory(exe_directory, sizeof(exe_directory)) == false) ||
+        (build_path(exe_directory, STATE_FILE_NAME, state_path, sizeof(state_path)) == false))
+    {
+        fprintf(stderr, "Error: cannot locate the state file path.\n");
+        return 1;
+    }
+
+    DWORD attributes = GetFileAttributesA(state_path);
+    if ((attributes == INVALID_FILE_ATTRIBUTES) || ((attributes & FILE_ATTRIBUTE_DIRECTORY) != 0))
+    {
+        report("nothing recorded - no state file at '%s'", state_path);
+        return 0;
+    }
+
+    state_entry_list_t entries = { 0 };
+    if (state_load(state_path, &entries) == false)
+    {
+        fprintf(stderr, "Error: cannot parse state file '%s'.\n", state_path);
+        return 1;
+    }
+
+    if (entries.count == 0)
+    {
+        report("no recorded programs in '%s'", state_path);
+        state_entry_list_destroy(&entries);
+        return 0;
+    }
+
+    report("recorded programs (launch order):");
+
+    unsigned alive_count = 0;
+    for (size_t i = 0; i < entries.count; ++i)
+    {
+        bool alive = (recorded_process_is_alive(entries.items[i].pid, entries.items[i].creation_time) != false);
+        if (alive != false) alive_count += 1;
+        report("  %-40s pid %-8lu %s", entries.items[i].section, (unsigned long)entries.items[i].pid,
+               (alive != false) ? "alive" : "gone");
+    }
+
+    report("%u of %u alive", alive_count, (unsigned)entries.count);
+
+    state_entry_list_destroy(&entries);
+    return 0;
+}
+
+int main(int argc, char** argv)
+{
+    if (argc < 2)
+    {
+        print_short_usage(argv[0]);
+        return 1;
+    }
+
+    const char* command = argv[1];
+
+    if ((strcmp(command, "--help") == 0) || (strcmp(command, "-h") == 0))
+    {
+        print_usage(argv[0]);
+        return 0;
+    }
+
+    if ((strcmp(command, "--version") == 0) || (strcmp(command, "-v") == 0))
+    {
+        printf("launcher %s\n", LAUNCHER_VERSION);
+        return 0;
+    }
+
+    bool is_start = (strcmp(command, "start") == 0) || (strcmp(command, "--start") == 0);
+    bool is_stop = (strcmp(command, "stop") == 0) || (strcmp(command, "--stop") == 0);
+    bool is_status = (strcmp(command, "status") == 0);
+
+    if ((is_start == false) && (is_stop == false) && (is_status == false))
+    {
+        fprintf(stderr, "Error: unknown command '%s'.\n", command);
+        print_short_usage(argv[0]);
+        return 1;
+    }
+
+    // Options after the command. 'stop' and 'status' accept --config for
+    // symmetry but ignore it: the state file is their source of truth.
+    const char* config_argument = NULL;
+
+    for (int i = 2; i < argc; ++i)
+    {
+        const char* option = argv[i];
+
+        if (strcmp(option, "--config") == 0)
+        {
+            if ((config_argument != NULL) || ((i + 1) >= argc))
+            {
+                fprintf(stderr, "Error: --config needs a file path and must be given once.\n");
+                return 1;
+            }
+            config_argument = argv[++i];
+        }
+        else if (option[0] == '-')
+        {
+            fprintf(stderr, "Error: unknown option '%s'.\n", option);
+            return 1;
+        }
+        else if ((is_stop != false) || (is_status != false))
+        {
+            fprintf(stderr, "Error: '%s' takes no arguments (it reads %s beside the executable).\n", command, STATE_FILE_NAME);
+            return 1;
+        }
+        else
+        {
+            if (config_argument != NULL)
+            {
+                fprintf(stderr, "Error: config file given twice.\n");
+                return 1;
+            }
+            config_argument = option;
+        }
+    }
+
+    if (is_stop != false) return run_stop();
+    if (is_status != false) return run_status();
+    return run_start(config_argument);
 }

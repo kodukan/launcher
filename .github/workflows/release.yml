@@ -27,21 +27,39 @@ jobs:
         shell: pwsh
         run: |
           @'
-          Launcher 1.0.0 — the first release.
+          Launcher 1.1.0 — lifecycle management: `start` / `stop` / `status`.
 
-          A small Windows tool that launches a sequence of programs from an INI config
-          and waits for each to be ready before starting the next: an HTTP health
-          endpoint (optionally requiring exact text in the response body), a TCP port,
-          plus an extra delay. Any failure — launch error, ready timeout, or the child
-          exiting early — aborts the whole sequence.
+          The launcher no longer only fires and forgets. `launcher start` launches the
+          sequence (one-shot, then exits) and records everything it started in
+          `launcher.state` beside the executable. `launcher stop` brings the stack down
+          in reverse launch order, walking each process tree deepest-child-first so no
+          helper processes are orphaned; `launcher status` reports what is still alive.
 
-          **Per-program keys**
+          **Safety**
 
-          - `binary`, `args`, `working_dir`
-          - `ready` — `http://host[:port][/path]`, `host:port`, or `port`
-          - `ready_contains` — exact text the HTTP response body must contain, e.g.
-            `ready_contains="loaded": true`
-          - `ready_timeout` (default 30000 ms), `delay` (default 0 ms)
+          - A recorded pid is only terminated after its process creation time is
+            re-verified, so a recycled pid is never touched.
+          - `start` refuses to run on top of a live stack (or a corrupt state file);
+            stale state files are cleaned up automatically.
+          - `stop`/`status` read the state file, not the ini — editing or moving the
+            config between start and stop breaks nothing.
+          - Processes that already exited are reported and skipped, not errors.
+
+          **CLI**
+
+          - `launcher start [--config file]`, `launcher stop`, `launcher status`
+          - `--help` / `-h` and `--version` / `-v`; a bare `launcher` prints a short
+            usage hint and exits with 1.
+          - The build switched to `SUBSYSTEM:CONSOLE`, so shells now wait for the
+            launcher and see its exit code.
+
+          **Config**
+
+          - `console` is now a per-section key; `[General] console` remains the
+            default for sections without one.
+          - `console=true` children get their own console window
+            (`CREATE_NEW_CONSOLE`) — their output never intertwines with the
+            launcher's log lines.
 
           **Build**
 
@@ -52,12 +70,12 @@ jobs:
           clang launcher.c -o launcher.exe "@compile_flags.txt"
           ```
 
-          The windowless subsystem and `ws2_32.lib` come via `#pragma comment`, so no
+          The console subsystem and `ws2_32.lib` come via `#pragma comment`, so no
           extra linker flags are needed.
 
           **Asset**
 
-          `launcher-v1.0.0-windows-x64.exe` — prebuilt with clang (`-O2 -std=c99`);
+          `launcher-v1.1.0-windows-x64.exe` — prebuilt with clang (`-O2 -std=c99`);
           drop it next to your `launcher.ini` and run.
           '@ | Set-Content -Path release-notes.md -Encoding utf8
 
