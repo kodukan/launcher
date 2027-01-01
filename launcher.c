@@ -636,13 +636,18 @@ static int platform_socket_recv(platform_socket_t socket_handle, char* buffer, s
 
 #endif
 
-// Winsock needs explicit startup and cleanup; POSIX sockets do not.
+// Winsock needs explicit startup and cleanup; POSIX sockets only need the
+// SIGPIPE rule above.
 static bool platform_socket_startup(void)
 {
 #ifdef _WIN32
     WSADATA wsa_data = { 0 };
     return (WSAStartup(MAKEWORD(2, 2), &wsa_data) == 0);
 #else
+    // A readiness probe writing to a server that hangs up would otherwise
+    // kill the launcher with SIGPIPE; ignored, send() fails with EPIPE
+    // instead and the probe treats it as a failed attempt.
+    signal(SIGPIPE, SIG_IGN);
     return true;
 #endif
 }

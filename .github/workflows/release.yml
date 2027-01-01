@@ -40,6 +40,13 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      # 'gh release create' needs a git repository (and the tag) in the
+      # working directory, so the release job checks the code out too.
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download artifacts
         uses: actions/download-artifact@v4
         with:
@@ -70,6 +77,8 @@ jobs:
             `stop` re-verifies it before signalling anything.
           - Early-exit detection uses `waitpid`; readiness probes speak plain POSIX
             sockets — no winsock startup on Linux.
+          - Readiness probes ignore `SIGPIPE`: a server hanging up mid-request makes
+            the write fail with `EPIPE` instead of killing the launcher.
 
           **Build**
 
